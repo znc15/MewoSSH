@@ -187,7 +187,7 @@ func (c *Controller) renderSyncSettingsCard(u *ui.Context, p theme.Palette) {
 				}
 				if mSecondaryBtn(u, p, "sync-snaps-btn", fmt.Sprintf("快照 (%d)", len(st.Snapshots)), st.Busy).Clicked() {
 					st.SnapshotsOpen = true
-					c.RefreshSyncStatusAsync()
+					c.RefreshSnapshotsAsync()
 				}
 			})
 			if len(st.Conflicts) > 0 {
@@ -420,8 +420,20 @@ func (c *Controller) renderSyncModals(u *ui.Context, p theme.Palette) {
 		if mPrimaryBtn(u, p, "snap-create", "立即创建快照", st.Busy).FillWidth().Clicked() {
 			c.CreateSyncSnapshotAsync()
 		}
+		if st.SnapshotsError != "" {
+			ui.Text(u, st.SnapshotsError).FontSize(fontCaption).TextColor(p.Vermilion)
+		}
+		if st.SnapshotsLoading && len(st.Snapshots) == 0 {
+			ui.Row(u).FillWidth().Padding(8, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Spinner(u).Size(16, 16)
+				ui.Text(u, "正在加载云端快照…").FontSize(fontBody).TextColor(p.TextMuted)
+			})
+			return
+		}
 		if len(st.Snapshots) == 0 {
-			ui.Text(u, "暂无云端快照").FontSize(fontBody).TextColor(p.TextMuted)
+			if st.SnapshotsError == "" {
+				ui.Text(u, "暂无云端快照").FontSize(fontBody).TextColor(p.TextMuted)
+			}
 			return
 		}
 		for _, sn := range st.Snapshots {

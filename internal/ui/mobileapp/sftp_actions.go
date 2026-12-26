@@ -441,6 +441,7 @@ func (c *Controller) runTransferTask(sess *Session, task *TransferTask, offerSav
 	c.Invalidate()
 
 	go func() {
+		defer cancel(nil)
 		defer func() {
 			c.TransfersMu.Lock()
 			if task.cancel != nil {

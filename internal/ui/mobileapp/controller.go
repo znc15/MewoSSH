@@ -375,8 +375,10 @@ type SyncUIState struct {
 	WebDAVUser string
 	WebDAVPass string
 
-	ConflictsOpen bool
-	SnapshotsOpen bool
+	ConflictsOpen    bool
+	SnapshotsOpen    bool
+	SnapshotsLoading bool
+	SnapshotsError   string
 }
 
 // VaultUIState manages lock screen, master password switch, and backup sheets.
@@ -533,10 +535,13 @@ type Controller struct {
 	Toast *ToastMessage
 
 	// Testing hooks
-	postUIMu         sync.Mutex
-	onPostUI         func()
-	openAuthURL      func(string) error
-	openInAppCaptcha func(geetest.Options, func(geetest.Result)) (*geetest.Session, error)
+	postUIMu           sync.Mutex
+	onPostUI           func()
+	postUITest         func(func())
+	mobileAuthTimeout  time.Duration
+	syncRefreshTimeout time.Duration
+	openAuthURL        func(string) error
+	openInAppCaptcha   func(geetest.Options, func(geetest.Result)) (*geetest.Session, error)
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -740,21 +745,39 @@ func (c *Controller) SyncSystemBars() {
 // PostUI schedules fn onto the UI goroutine safely. Callbacks arriving after
 // Close or window destruction are dropped instead of running off-thread.
 func (c *Controller) PostUI(fn func()) {
+	_ = c.postUI(fn)
+}
+
+func (c *Controller) postUI(fn func()) bool {
 	if fn == nil || c.closed.Load() {
-		return
+		return false
 	}
 	if c.Win != nil {
 		if c.Win.IsDestroyed() {
-			return
+			return false
 		}
 		c.Win.Update(func() {
 			if !c.closed.Load() {
 				fn()
 			}
 		})
-		return
+		return true
 	}
 	c.postUIMu.Lock()
+	testDispatch := c.postUITest
+	if testDispatch != nil {
+		cb := c.onPostUI
+		c.postUIMu.Unlock()
+		testDispatch(func() {
+			if !c.closed.Load() {
+				fn()
+			}
+			if cb != nil {
+				cb()
+			}
+		})
+		return true
+	}
 	if !c.closed.Load() {
 		fn()
 	}
@@ -763,6 +786,7 @@ func (c *Controller) PostUI(fn func()) {
 	if cb != nil {
 		cb()
 	}
+	return true
 }
 
 // Invalidate triggers a window repaint when attached.
@@ -908,12 +932,18 @@ func (c *Controller) Notify(msg string, isErr bool) {
 	}
 	c.Invalidate()
 	go func(shown *ToastMessage) {
-		time.Sleep(3300 * time.Millisecond)
-		c.PostUI(func() {
-			if c.Toast == shown {
-				c.Toast = nil
-			}
-		})
+		timer := time.NewTimer(3300 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			c.PostUI(func() {
+				if c.Toast == shown {
+					c.Toast = nil
+				}
+			})
+		case <-c.ctx.Done():
+			return
+		}
 	}(c.Toast)
 }
 

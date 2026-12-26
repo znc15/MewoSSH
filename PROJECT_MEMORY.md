@@ -27,3 +27,8 @@
 - 应用图标资产升级为「曜石底板 + 原铝猫头外壳 + 下沉式曜石终端视窗 + 翡翠光标」双源文件体系：`assets/mewossh_icon.svg`（桌面端与全端应用内图标）与 `assets/android_icon_foreground.svg`（Android 108dp 自适应前景层，缩放 0.76 落于 66dp 圆形安全区，配合 `#151820` 背景与启动页）。运行 `go generate ./assets` 同步生成 `mewossh_icon.png` 与 `android_icon_foreground.png`，并由 `assets/icons_test.go` 校验无不支持 SVG 特性且字节一致。
 - `cmd/mewossh/main_android.go` 在 `init()` 中为 Android 14+ 补充 `/apex/com.android.conscrypt/cacerts` 到 `SSL_CERT_DIR`；`internal/sync/provider_mewocloud.go` 与 `internal/ui/mobileapp/vault_sync_actions.go` 识别 Cloudflare `Cf-Mitigated: challenge` 与 HTTP 403/5xx 状态码并给出明确错误提示。
 - 手机端云端同步已与桌面端对齐无感自动密钥派生（移除全部手动「同步密钥/口令/恢复密钥」入口）：登录 MewoCloud（或保存 S3/WebDAV）时按与桌面端逐字节一致的 `HMAC-SHA256("mewossh.sync.wrap.v1\x00...")` 派生包装密钥并经本地保险箱密文持久化至 `mewossh.sync.wrap.*` 偏好，跨端自动解锁已有桌面端端到端信封；同步任务由 `syncEpoch`、`syncWorkerMu` 与 `syncVaultLocked()` 串行保护，并在坏设备保险箱重置时同步清理旧包装密钥偏好、加密冲突表与本地合并快照。
+
+## 2026-12-27 移动端异步 PostUI 同步生命周期修复
+
+- `internal/ui/mobileapp/controller.go` 提供 `postUI(fn) bool` 与测试钩子 `postUITest`（模拟真机 `mygo.Window.Update` 异步入队）；所有同步后台协程不再在工作协程内 `defer opCancel()`，而是通过 `finishSyncOp` / `posted` 在 UI 回调读取 `opCtx.Err() != nil` 之后再释放取消句柄，彻底消除真机上同步转圈结束但回调被静默丢弃的问题。
+- 快照与冲突操作统一复用 `runWithPreparedSyncKey`（30s 超时 + 自动 `prepareSyncKey` 解锁），`RefreshSnapshotsAsync` 将交互式刷新错误与超时显式呈现在快照弹窗中；冷启动跳过生物识别门禁后无条件触发 `RefreshSyncStatusAsync()`。

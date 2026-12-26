@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -960,26 +961,29 @@ func TestMobileCloudflareChallengeErrorDiagnostic(t *testing.T) {
 }
 
 type mockMewoCloudServer struct {
-	t        *testing.T
-	srv      *httptest.Server
-	mu       sync.Mutex
-	userID   string
-	email    string
-	password string
-	envelope mewosync.KeyEnvelope
-	rev      int64
-	records  []mewosync.SyncRecord
-	snaps    []mewosync.SnapshotMeta
-	putCalls int
+	t                 *testing.T
+	srv               *httptest.Server
+	mu                sync.Mutex
+	userID            string
+	email             string
+	password          string
+	envelope          mewosync.KeyEnvelope
+	rev               int64
+	records           []mewosync.SyncRecord
+	snaps             []mewosync.SnapshotMeta
+	snapPayloads      map[string]mewosync.SnapshotPayload
+	putCalls          int
+	forceUnauthorized atomic.Bool
 }
 
 func newMockMewoCloudServer(t *testing.T, userID, email, password string) *mockMewoCloudServer {
 	t.Helper()
 	m := &mockMewoCloudServer{
-		t:        t,
-		userID:   userID,
-		email:    email,
-		password: password,
+		t:            t,
+		userID:       userID,
+		email:        email,
+		password:     password,
+		snapPayloads: make(map[string]mewosync.SnapshotPayload),
 	}
 	m.srv = httptest.NewServer(http.HandlerFunc(m.handle))
 	t.Cleanup(m.srv.Close)
@@ -988,6 +992,11 @@ func newMockMewoCloudServer(t *testing.T, userID, email, password string) *mockM
 
 func (m *mockMewoCloudServer) handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if m.forceUnauthorized.Load() && r.URL.Path != "/api/v1/auth/config" && r.URL.Path != "/api/v1/auth/login" && r.URL.Path != "/api/v1/auth/desktop/exchange" {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":{"code":"unauthorized","message":"token expired"}}`)
+		return
+	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /api/v1/auth/config":
 		fmt.Fprint(w, `{"geetest":{"enabled":false},"oauth":{"github":true,"google":false},"email_verification":{"required":false}}`)
@@ -1130,12 +1139,30 @@ func (m *mockMewoCloudServer) handle(w http.ResponseWriter, r *http.Request) {
 			CreatedAt:   time.Now().UTC(),
 		}
 		m.snaps = append(m.snaps, meta)
+		m.snapPayloads[meta.ID] = mewosync.SnapshotPayload{
+			Snapshot:      meta,
+			NonceB64:      in.NonceB64,
+			CiphertextB64: in.CiphertextB64,
+		}
 		m.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"snapshot": meta})
 	case "POST /api/v1/auth/logout":
 		w.WriteHeader(http.StatusNoContent)
 	default:
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/snapshots/") {
+			id := strings.TrimPrefix(r.URL.Path, "/api/v1/snapshots/")
+			m.mu.Lock()
+			payload, ok := m.snapPayloads[id]
+			m.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"error":{"code":"not_found"}}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(payload)
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 	}
 }
@@ -2038,4 +2065,1104 @@ func TestMobileSyncS3WebDAVTargetIsolationAndNoLegacyErrorLeak(t *testing.T) {
 	ctrl2.ResolveAllSyncConflictsAsync(mewosync.ResolveKeepLocal)
 	waitUntil(t, 3*time.Second, func() bool { return !ctrl2.SyncState.Busy && ctrl2.SyncState.StatusIsError }, "ResolveAllSyncConflictsAsync locked error")
 	assertCleanLockedErr("ResolveAllSyncConflictsAsync")
+}
+
+// asyncUIQueue replicates real Android mygo.Window.Update by enqueueing PostUI
+// callbacks onto a buffered channel and returning immediately so worker goroutines
+// exit and run all their defers BEFORE the UI thread drains the callback.
+type asyncUIQueue struct {
+	ch chan func()
+}
+
+func attachAsyncUIQueue(ctrl *Controller) *asyncUIQueue {
+	q := &asyncUIQueue{ch: make(chan func(), 256)}
+	ctrl.postUIMu.Lock()
+	ctrl.postUITest = func(fn func()) {
+		q.ch <- fn
+	}
+	ctrl.postUIMu.Unlock()
+	return q
+}
+
+func (q *asyncUIQueue) waitPending(t *testing.T, timeout time.Duration, minCount int, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if len(q.ch) >= minCount {
+			// Give the worker goroutine time to return and run all defers
+			// before the UI callback executes, matching real Android scheduling.
+			time.Sleep(10 * time.Millisecond)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %d queued UI callback(s) (%s), got %d", minCount, desc, len(q.ch))
+}
+
+func (q *asyncUIQueue) drainOne() bool {
+	select {
+	case fn := <-q.ch:
+		fn()
+		return true
+	default:
+		return false
+	}
+}
+
+func (q *asyncUIQueue) drainAll() int {
+	n := 0
+	for q.drainOne() {
+		n++
+	}
+	return n
+}
+
+func (q *asyncUIQueue) takeAll() []func() {
+	var out []func()
+	for {
+		select {
+		case fn := <-q.ch:
+			out = append(out, fn)
+		default:
+			return out
+		}
+	}
+}
+
+func (q *asyncUIQueue) drainUntil(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		select {
+		case fn := <-q.ch:
+			// Brief pause ensures the posting worker goroutine has exited and run
+			// all defers before executing fn on the simulated UI thread.
+			time.Sleep(5 * time.Millisecond)
+			fn()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if cond() {
+		return
+	}
+	t.Fatalf("timeout draining async UI queue for %s", desc)
+}
+
+func TestMobileSyncAsyncPostUIDispatchAllOperations(t *testing.T) {
+	const (
+		userID   = "user-android-async-1"
+		email    = "android-async@example.test"
+		password = "AndroidAsyncPass#2026"
+	)
+	cloud := newMockMewoCloudServer(t, userID, email, password)
+
+	// Set up a desktop client sharing the same MewoCloud account so we can seed
+	// hosts, create real conflicts, and verify snapshots end-to-end.
+	ctx := context.Background()
+	deskDir := t.TempDir()
+	deskStore, err := storage.Open(ctx, filepath.Join(deskDir, "desk.db"))
+	if err != nil {
+		t.Fatalf("desk storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = deskStore.Close() })
+	deskVault := vault.New()
+	deskMeta, err := deskVault.InitDeviceMode(deskDir)
+	if err != nil {
+		t.Fatalf("desk InitDeviceMode: %v", err)
+	}
+	if err := deskStore.SaveVaultMeta(ctx, deskMeta); err != nil {
+		t.Fatalf("desk SaveVaultMeta: %v", err)
+	}
+	deskHost1, err := deskStore.SaveConnection(ctx, core.Connection{
+		Name: "桌面主机-1", Host: "203.0.113.101", Port: 22, Username: "ops", AuthType: core.AuthPassword,
+	})
+	if err != nil {
+		t.Fatalf("desk SaveConnection 1: %v", err)
+	}
+	deskHost2, err := deskStore.SaveConnection(ctx, core.Connection{
+		Name: "桌面主机-2", Host: "203.0.113.102", Port: 2222, Username: "admin", AuthType: core.AuthPassword,
+	})
+	if err != nil {
+		t.Fatalf("desk SaveConnection 2: %v", err)
+	}
+	deskCloud, err := mewosync.NewMewoCloudProvider(cloud.srv.URL, nil)
+	if err != nil {
+		t.Fatalf("desk NewMewoCloudProvider: %v", err)
+	}
+	deskCloud.SetSession(mewosync.AuthSession{
+		AccessToken:  "acc-desktop-async",
+		RefreshToken: "ref-desktop-async",
+		DeviceID:     "dev-desktop-async",
+		User:         mewosync.AccountUser{ID: userID, Email: email},
+	})
+	deskEng := mewosync.NewEngine(deskStore, deskVault, mewosync.SyncConfig{
+		Backend:  mewosync.BackendMewoCloud,
+		DeviceID: "dev-desktop-async",
+		MewoCloud: mewosync.MewoCloudConfig{
+			Endpoint: cloud.srv.URL, UserID: userID, UserEmail: email, DeviceID: "dev-desktop-async",
+		},
+	}, deskCloud)
+	if _, err := deskEng.Initialize(ctx, desktopMewoCloudWrappingKey(password, userID)); err != nil {
+		t.Fatalf("desk Initialize: %v", err)
+	}
+	if _, err := deskEng.SyncWithSnapshot(ctx, ""); err != nil {
+		t.Fatalf("desk SyncWithSnapshot: %v", err)
+	}
+	if _, err := deskEng.CreateSnapshot(ctx, "Desktop Seed"); err != nil {
+		t.Fatalf("desk CreateSnapshot: %v", err)
+	}
+
+	ctrl := newTestController(t)
+	q := attachAsyncUIQueue(ctrl)
+	ctrl.SyncState.AuthEndpoint = cloud.srv.URL
+	ctrl.openAuthURL = func(string) error { return nil }
+
+	// 1. SubmitMewoCloudAuthAsync: failed auth must set AuthError under async PostUI.
+	ctrl.OpenMewoCloudAuthSheet(false)
+	q.drainUntil(t, 3*time.Second, func() bool { return !ctrl.SyncState.AuthConfigLoading }, "auth config loaded")
+
+	ctrl.SyncState.AuthEmail = email
+	ctrl.SyncState.AuthPassword = "wrong-password"
+	ctrl.SubmitMewoCloudAuthAsync()
+	q.drainUntil(t, 3*time.Second, func() bool { return !ctrl.SyncState.Busy }, "failed auth finishes")
+	if ctrl.SyncState.AuthError == "" || ctrl.SyncState.SignedIn || !ctrl.SyncState.AuthSheetOpen {
+		t.Fatalf("failed auth callback dropped under async PostUI: err=%q signedIn=%v open=%v",
+			ctrl.SyncState.AuthError, ctrl.SyncState.SignedIn, ctrl.SyncState.AuthSheetOpen)
+	}
+
+	// 2. SubmitMewoCloudAuthAsync: successful login closes AuthSheetOpen, installs remote/engine, unlocks key, notifies.
+	ctrl.Toast = nil
+	ctrl.SyncState.AuthPassword = password
+	ctrl.SubmitMewoCloudAuthAsync()
+	q.drainUntil(t, 5*time.Second, func() bool { return !ctrl.SyncState.Busy }, "successful login finishes")
+	if ctrl.SyncState.AuthSheetOpen || !ctrl.SyncState.SignedIn ||
+		ctrl.syncRemote == nil || ctrl.syncEngine == nil ||
+		!ctrl.SyncState.KeyInitialized || !ctrl.SyncState.KeyUnlocked ||
+		ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已登录 MewoCloud") {
+		t.Fatalf("successful login callback dropped under async PostUI: open=%v signedIn=%v remote=%v eng=%v init=%v unlock=%v toast=%+v",
+			ctrl.SyncState.AuthSheetOpen, ctrl.SyncState.SignedIn, ctrl.syncRemote != nil, ctrl.syncEngine != nil,
+			ctrl.SyncState.KeyInitialized, ctrl.SyncState.KeyUnlocked, ctrl.Toast)
+	}
+
+	// 3. RefreshSyncStatusAsync: updates KeyInitialized, KeyUnlocked, RemoteRev, Snapshots.
+	cloud.mu.Lock()
+	wantSnaps := len(cloud.snaps)
+	cloud.mu.Unlock()
+	if wantSnaps == 0 {
+		t.Fatal("expected seeded snapshots on mock cloud")
+	}
+	ctrl.SyncState.KeyInitialized = false
+	ctrl.SyncState.KeyUnlocked = false
+	ctrl.SyncState.Snapshots = nil
+	ctrl.SyncState.RemoteRev = -1
+	ctrl.RefreshSyncStatusAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return ctrl.SyncState.KeyInitialized && ctrl.SyncState.KeyUnlocked &&
+			len(ctrl.SyncState.Snapshots) == wantSnaps && ctrl.SyncState.RemoteRev == 0 &&
+			ctrl.syncRefreshCancel == nil
+	}, "RefreshSyncStatusAsync unlocked")
+
+	// 4. SyncNowAsync success: pulls desktop hosts, reloads Connections, updates LastRecord & RemoteRev, non-error Toast.
+	ctrl.Toast = nil
+	ctrl.SyncNowAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.LastRecord.AtMS > 0 && len(ctrl.Connections) == 2
+	}, "SyncNowAsync success")
+	if ctrl.SyncState.StatusIsError || ctrl.SyncState.RemoteRev == 0 ||
+		ctrl.SyncState.LastRecord.Outcome != "success" || ctrl.SyncState.LastRecord.PulledCount < 2 ||
+		ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "同步完成") {
+		t.Fatalf("SyncNowAsync success UI update incomplete: err=%v rev=%d rec=%+v toast=%+v",
+			ctrl.SyncState.StatusIsError, ctrl.SyncState.RemoteRev, ctrl.SyncState.LastRecord, ctrl.Toast)
+	}
+	// Drain follow-up RefreshSyncStatusAsync queued by SyncNowAsync.
+	q.drainUntil(t, 3*time.Second, func() bool { return ctrl.syncRefreshCancel == nil }, "follow-up refresh after sync")
+
+	// 5. CreateSyncSnapshotAsync under async PostUI.
+	ctrl.Toast = nil
+	prevSnaps := len(ctrl.SyncState.Snapshots)
+	ctrl.CreateSyncSnapshotAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.Toast != nil && strings.Contains(ctrl.Toast.Text, "已创建云端快照")
+	}, "CreateSyncSnapshotAsync")
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return len(ctrl.SyncState.Snapshots) == prevSnaps+1
+	}, "snapshots refreshed after CreateSyncSnapshotAsync")
+	var snapID string
+	for _, s := range ctrl.SyncState.Snapshots {
+		if strings.HasPrefix(s.Label, "Android ") {
+			snapID = s.ID
+			break
+		}
+	}
+	if snapID == "" {
+		t.Fatalf("expected newly created Android snapshot in %+v", ctrl.SyncState.Snapshots)
+	}
+
+	// 6. RestoreSyncSnapshotAsync under async PostUI: delete a host locally, restore snapshot, verify host returns.
+	ctrl.DeleteConnection(deskHost2.ID)
+	if len(ctrl.Connections) != 1 {
+		t.Fatalf("expected 1 host after delete, got %d", len(ctrl.Connections))
+	}
+	ctrl.Toast = nil
+	ctrl.SyncState.SnapshotsOpen = true
+	ctrl.RestoreSyncSnapshotAsync(snapID)
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && !ctrl.SyncState.SnapshotsOpen && len(ctrl.Connections) == 2
+	}, "RestoreSyncSnapshotAsync")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已恢复所选云端快照") {
+		t.Fatalf("RestoreSyncSnapshotAsync toast mismatch: %+v", ctrl.Toast)
+	}
+
+	// 7. Real conflicts -> ResolveSyncConflictAsync & ResolveAllSyncConflictsAsync under async PostUI.
+	// Modify both hosts locally on mobile and remotely on desktop to generate 2 conflicts.
+	for _, conn := range ctrl.Connections {
+		conn.Name += "-mobile"
+		if _, err := ctrl.Store.SaveConnection(ctx, conn); err != nil {
+			t.Fatalf("mobile edit %s: %v", conn.ID, err)
+		}
+	}
+	deskHost1.Name = "桌面主机-1-remote"
+	if _, err := deskStore.SaveConnection(ctx, deskHost1); err != nil {
+		t.Fatalf("desk edit 1: %v", err)
+	}
+	deskHost2.Name = "桌面主机-2-remote"
+	if _, err := deskStore.SaveConnection(ctx, deskHost2); err != nil {
+		t.Fatalf("desk edit 2: %v", err)
+	}
+	if _, err := deskEng.SyncWithSnapshot(ctx, ""); err != nil {
+		t.Fatalf("desk push edits: %v", err)
+	}
+
+	ctrl.SyncNowAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && len(ctrl.SyncState.Conflicts) == 2
+	}, "SyncNowAsync surfaces 2 conflicts")
+	q.drainUntil(t, 3*time.Second, func() bool { return ctrl.syncRefreshCancel == nil }, "refresh after conflict sync")
+
+	firstConflictID := ctrl.SyncState.Conflicts[0].ID
+	ctrl.Toast = nil
+	ctrl.ResolveSyncConflictAsync(firstConflictID, mewosync.ResolveUseRemote)
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && len(ctrl.SyncState.Conflicts) == 1
+	}, "ResolveSyncConflictAsync")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已处理同步冲突") {
+		t.Fatalf("ResolveSyncConflictAsync toast mismatch: %+v", ctrl.Toast)
+	}
+
+	ctrl.Toast = nil
+	ctrl.ResolveAllSyncConflictsAsync(mewosync.ResolveKeepLocal)
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && len(ctrl.SyncState.Conflicts) == 0
+	}, "ResolveAllSyncConflictsAsync")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已处理 1 条冲突") {
+		t.Fatalf("ResolveAllSyncConflictsAsync toast mismatch: %+v", ctrl.Toast)
+	}
+
+	// 8. SyncNowAsync failure path: ErrUnauthorized maps to clear MewoCloud re-login error & toast.
+	cloud.forceUnauthorized.Store(true)
+	ctrl.Toast = nil
+	ctrl.SyncNowAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.StatusIsError
+	}, "SyncNowAsync ErrUnauthorized")
+	const wantUnauthCloud = "MewoCloud 登录已失效，请退出后重新登录"
+	if ctrl.SyncState.StatusText != wantUnauthCloud ||
+		ctrl.Toast == nil || !ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, wantUnauthCloud) {
+		t.Fatalf("SyncNowAsync ErrUnauthorized mismatch: status=%q toast=%+v", ctrl.SyncState.StatusText, ctrl.Toast)
+	}
+	cloud.forceUnauthorized.Store(false)
+
+	// Verify mobileSyncErrorText mappings for non-MewoCloud ErrUnauthorized, DeadlineExceeded, and ErrVaultLocked.
+	if got := mobileSyncErrorText(mewosync.BackendS3, mewosync.ErrUnauthorized); got != "远端认证已失效，请检查凭据后重试" {
+		t.Fatalf("mobileSyncErrorText(S3, ErrUnauthorized) = %q", got)
+	}
+	if got := mobileSyncErrorText(mewosync.BackendMewoCloud, context.DeadlineExceeded); got != "同步请求超时，请检查网络后重试" {
+		t.Fatalf("mobileSyncErrorText(DeadlineExceeded) = %q", got)
+	}
+	if got := mobileSyncErrorText(mewosync.BackendMewoCloud, vault.ErrVaultLocked); got != "请先解锁保险箱" {
+		t.Fatalf("mobileSyncErrorText(ErrVaultLocked) = %q", got)
+	}
+
+	// 9. LogoutMewoCloudAsync under async PostUI.
+	ctrl.Toast = nil
+	ctrl.LogoutMewoCloudAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && !ctrl.SyncState.SignedIn
+	}, "LogoutMewoCloudAsync")
+	if ctrl.SyncState.KeyUnlocked || ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已退出 MewoCloud 账号") {
+		t.Fatalf("LogoutMewoCloudAsync UI update mismatch: unlocked=%v toast=%+v", ctrl.SyncState.KeyUnlocked, ctrl.Toast)
+	}
+
+	// 10. DetachSyncAsync under async PostUI.
+	ctrl.Toast = nil
+	ctrl.DetachSyncAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.Config.Backend == mewosync.BackendOff && ctrl.SyncState.AssociatedBackend == ""
+	}, "DetachSyncAsync")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已解除云端同步关联") {
+		t.Fatalf("DetachSyncAsync toast mismatch: %+v", ctrl.Toast)
+	}
+
+	// 11. SwitchSyncBackendAsync under async PostUI.
+	ctrl.Toast = nil
+	ctrl.SwitchSyncBackendAsync(mewosync.BackendWebDAV)
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.Config.Backend == mewosync.BackendWebDAV
+	}, "SwitchSyncBackendAsync")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已切换同步后端") {
+		t.Fatalf("SwitchSyncBackendAsync toast mismatch: %+v", ctrl.Toast)
+	}
+
+	// 12. SaveS3SyncConfigAsync under async PostUI.
+	ctrl.Toast = nil
+	ctrl.SyncState.S3Endpoint = "https://s3.example.invalid"
+	ctrl.SyncState.S3Region = "auto"
+	ctrl.SyncState.S3Bucket = "async-bkt"
+	ctrl.SyncState.S3AccessKey = "AKIA-ASYNC"
+	ctrl.SyncState.S3SecretKey = "secret-async"
+	ctrl.SaveS3SyncConfigAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.Config.Backend == mewosync.BackendS3 && ctrl.SyncState.Config.S3.Bucket == "async-bkt"
+	}, "SaveS3SyncConfigAsync")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已保存 S3 同步配置") {
+		t.Fatalf("SaveS3SyncConfigAsync toast mismatch: %+v", ctrl.Toast)
+	}
+	ctrl.cancelSyncRefresh()
+	q.drainAll()
+
+	// 13. SaveWebDAVSyncConfigAsync under async PostUI.
+	ctrl.Toast = nil
+	ctrl.SyncState.WebDAVURL = "https://dav.example.invalid/mewo"
+	ctrl.SyncState.WebDAVUser = "davuser"
+	ctrl.SyncState.WebDAVPass = "davpass"
+	ctrl.SaveWebDAVSyncConfigAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.Config.Backend == mewosync.BackendWebDAV && ctrl.SyncState.Config.WebDAV.Endpoint == "https://dav.example.invalid/mewo"
+	}, "SaveWebDAVSyncConfigAsync")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已保存 WebDAV 同步配置") {
+		t.Fatalf("SaveWebDAVSyncConfigAsync toast mismatch: %+v", ctrl.Toast)
+	}
+	ctrl.cancelSyncRefresh()
+	q.drainAll()
+
+	// 14. StartMewoCloudBrowserLogin + RefreshSyncStatusAsync missing wrapping key + SyncNowAsync ErrSyncKeyLocked under async PostUI.
+	ctrlLocked := newTestController(t)
+	qLocked := attachAsyncUIQueue(ctrlLocked)
+	ctrlLocked.SyncState.AuthEndpoint = cloud.srv.URL
+	ctrlLocked.openAuthURL = func(string) error { return nil }
+
+	ctrlLocked.StartMewoCloudBrowserLogin("")
+	qLocked.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrlLocked.SyncState.Busy && ctrlLocked.SyncState.pendingPKCE.state != "" &&
+			ctrlLocked.Toast != nil && strings.Contains(ctrlLocked.Toast.Text, "请在浏览器中完成授权")
+	}, "StartMewoCloudBrowserLogin under async PostUI")
+
+	state := ctrlLocked.SyncState.pendingPKCE.state
+	ctrlLocked.HandleDeepLinkURL("mewossh://auth/callback?" + url.Values{"state": {state}, "code": {"async-oauth-code"}}.Encode())
+	qLocked.drainUntil(t, 5*time.Second, func() bool {
+		return ctrlLocked.SyncState.SignedIn && !ctrlLocked.SyncState.Busy
+	}, "OAuth callback completes under async PostUI")
+
+	// Reset flags and run RefreshSyncStatusAsync to confirm it detects missing wrapping key (KeyInitialized=true, KeyUnlocked=false).
+	ctrlLocked.SyncState.KeyInitialized = false
+	ctrlLocked.SyncState.KeyUnlocked = true
+	ctrlLocked.RefreshSyncStatusAsync()
+	qLocked.drainUntil(t, 5*time.Second, func() bool {
+		return ctrlLocked.SyncState.KeyInitialized && !ctrlLocked.SyncState.KeyUnlocked && ctrlLocked.syncRefreshCancel == nil
+	}, "RefreshSyncStatusAsync detects missing wrapping key")
+
+	// SyncNowAsync failure path: ErrSyncKeyLocked sets StatusIsError, StatusText, and error Toast.
+	ctrlLocked.Toast = nil
+	ctrlLocked.SyncNowAsync()
+	qLocked.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrlLocked.SyncState.Busy && ctrlLocked.SyncState.StatusIsError
+	}, "SyncNowAsync ErrSyncKeyLocked under async PostUI")
+	const wantLockedMsg = "当前设备缺少账号同步凭据，请退出后使用邮箱与密码重新登录"
+	if ctrlLocked.SyncState.StatusText != wantLockedMsg ||
+		ctrlLocked.Toast == nil || !ctrlLocked.Toast.IsError || !strings.Contains(ctrlLocked.Toast.Text, wantLockedMsg) {
+		t.Fatalf("SyncNowAsync ErrSyncKeyLocked mismatch: status=%q toast=%+v", ctrlLocked.SyncState.StatusText, ctrlLocked.Toast)
+	}
+}
+
+func TestMobileSyncAsyncPostUIQueuedCancellationRace(t *testing.T) {
+	const (
+		userID   = "user-race-async-1"
+		email    = "race-async@example.test"
+		password = "RaceAsyncPass#2026"
+	)
+
+	var (
+		blockPull   atomic.Bool
+		pullEntered = make(chan struct{}, 4)
+		pullDone    = make(chan struct{}, 4)
+		snapsDone   = make(chan struct{}, 4)
+		releasePull = make(chan struct{})
+	)
+	baseCloud := newMockMewoCloudServer(t, userID, email, password)
+	seedDesktopSyncHost(t, baseCloud.srv.URL, userID, email, password, core.Connection{
+		Name: "竞态测试机", Host: "198.51.100.200", Port: 22, Username: "ops", AuthType: core.AuthPassword,
+	})
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/sync/pull" && blockPull.Load() {
+			select {
+			case pullEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releasePull:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		baseCloud.handle(w, r)
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/sync/pull" {
+			select {
+			case pullDone <- struct{}{}:
+			default:
+			}
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshots" {
+			select {
+			case snapsDone <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer proxySrv.Close()
+
+	drainCh := func(ch chan struct{}) {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+
+	ctrl := newTestController(t)
+	q := attachAsyncUIQueue(ctrl)
+	ctrl.SwitchToMasterPasswordAsync("MasterRace#2026", "MasterRace#2026")
+	q.drainUntil(t, 5*time.Second, func() bool { return ctrl.Vault.Mode() == vault.ModeMasterPassword }, "master password mode")
+
+	// Sign in and unlock sync.
+	ctrl.SyncState.AuthEndpoint = proxySrv.URL
+	ctrl.OpenMewoCloudAuthSheet(false)
+	q.drainUntil(t, 3*time.Second, func() bool { return !ctrl.SyncState.AuthConfigLoading }, "auth config")
+	ctrl.SyncState.AuthEmail = email
+	ctrl.SyncState.AuthPassword = password
+	ctrl.SubmitMewoCloudAuthAsync()
+	q.drainUntil(t, 5*time.Second, func() bool { return ctrl.SyncState.SignedIn && !ctrl.SyncState.Busy }, "login")
+	q.drainAll()
+
+	// Case A: LockVaultNow() runs AFTER SyncNowAsync worker enqueues its PostUI callback and BEFORE UI queue drains.
+	drainCh(pullDone)
+	ctrl.Toast = nil
+	ctrl.SyncNowAsync()
+	select {
+	case <-pullDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SyncNowAsync pull to complete on server")
+	}
+	// Wait until worker exits syncWorkerMu and enqueues its finishSyncOp callback.
+	ctrl.syncWorkerMu.Lock()
+	ctrl.syncWorkerMu.Unlock()
+	q.waitPending(t, 5*time.Second, 1, "SyncNowAsync queued before lock")
+	if !ctrl.SyncState.Busy || ctrl.syncOpCancel == nil {
+		t.Fatalf("expected Busy=true and syncOpCancel!=nil while callback is still queued")
+	}
+
+	// Lock vault before draining the queued callback.
+	ctrl.LockVaultNow()
+	ctrl.Toast = nil
+	ctrl.Connections = nil
+
+	// Drain the stale queued callback: must NOT clobber Busy, syncOpCancel, KeyUnlocked, StatusText, Connections, or Toast.
+	if drained := q.drainAll(); drained == 0 {
+		t.Fatal("expected at least one queued callback to drain")
+	}
+	if ctrl.SyncState.Busy || ctrl.syncOpCancel != nil ||
+		ctrl.SyncState.KeyUnlocked || ctrl.SyncState.StatusText != "" ||
+		ctrl.SyncState.StatusIsError || len(ctrl.Connections) != 0 || ctrl.Toast != nil {
+		t.Fatalf("stale SyncNowAsync callback clobbered locked state: busy=%v cancel=%v unlock=%v status=%q err=%v conns=%d toast=%+v",
+			ctrl.SyncState.Busy, ctrl.syncOpCancel != nil, ctrl.SyncState.KeyUnlocked,
+			ctrl.SyncState.StatusText, ctrl.SyncState.StatusIsError, len(ctrl.Connections), ctrl.Toast)
+	}
+
+	// Case B: A newer in-flight sync op starts AFTER an earlier worker enqueues its PostUI callback and BEFORE UI drains.
+	ctrl.UnlockWithPasswordAsync("MasterRace#2026")
+	q.drainUntil(t, 5*time.Second, func() bool { return !ctrl.Vault.IsLocked() && !ctrl.VaultState.UnlockBusy }, "unlock vault")
+	q.drainUntil(t, 5*time.Second, func() bool { return ctrl.SyncState.KeyUnlocked && ctrl.syncRefreshCancel == nil }, "refresh after unlock")
+	q.drainAll()
+
+	// B1: RefreshSyncStatusAsync queues a callback, then SyncNowAsync (blocked on server) starts before drain.
+	drainCh(snapsDone)
+	ctrl.SyncState.StatusText = ""
+	ctrl.Toast = nil
+	ctrl.RefreshSyncStatusAsync()
+	select {
+	case <-snapsDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for RefreshSyncStatusAsync snapshots request")
+	}
+	ctrl.syncWorkerMu.Lock()
+	ctrl.syncWorkerMu.Unlock()
+	q.waitPending(t, 5*time.Second, 1, "RefreshSyncStatusAsync queued")
+	staleRefreshCallbacks := q.takeAll()
+
+	blockPull.Store(true)
+	ctrl.SyncNowAsync()
+	select {
+	case <-pullEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for newer SyncNowAsync to enter pull")
+	}
+	if !ctrl.SyncState.Busy || ctrl.syncOpCancel == nil || ctrl.SyncState.StatusText != "正在同步…" {
+		t.Fatalf("expected active newer sync op, busy=%v cancel=%v status=%q",
+			ctrl.SyncState.Busy, ctrl.syncOpCancel != nil, ctrl.SyncState.StatusText)
+	}
+
+	// Execute stale refresh callbacks while newer SyncNowAsync is in flight.
+	for _, fn := range staleRefreshCallbacks {
+		fn()
+	}
+	if !ctrl.SyncState.Busy || ctrl.syncOpCancel == nil || ctrl.SyncState.StatusText != "正在同步…" || ctrl.Toast != nil {
+		t.Fatalf("stale RefreshSyncStatusAsync callback clobbered in-flight sync op: busy=%v cancel=%v status=%q toast=%+v",
+			ctrl.SyncState.Busy, ctrl.syncOpCancel != nil, ctrl.SyncState.StatusText, ctrl.Toast)
+	}
+
+	// B2: Enqueue a stale finishSyncOp callback from an older epoch and drain it while the newer op is still in flight.
+	staleOpCtx, staleOpCancel := context.WithCancel(context.Background())
+	oldEpoch := ctrl.syncEpoch - 1
+	posted := ctrl.finishSyncOp(oldEpoch, staleOpCtx, staleOpCancel, func() {
+		ctrl.SyncState.KeyUnlocked = false
+		ctrl.SyncState.StatusText = "stale-clobber"
+		ctrl.Connections = nil
+		ctrl.Notify("stale-toast", true)
+	})
+	if !posted {
+		t.Fatal("expected stale finishSyncOp to enqueue")
+	}
+	for _, fn := range q.takeAll() {
+		fn()
+	}
+	if staleOpCtx.Err() == nil {
+		t.Fatal("expected stale finishSyncOp to cancel its own opCtx to avoid leaks")
+	}
+	if !ctrl.SyncState.Busy || ctrl.syncOpCancel == nil ||
+		!ctrl.SyncState.KeyUnlocked || ctrl.SyncState.StatusText != "正在同步…" || ctrl.Toast != nil {
+		t.Fatalf("stale finishSyncOp callback clobbered newer op: busy=%v cancel=%v unlock=%v status=%q toast=%+v",
+			ctrl.SyncState.Busy, ctrl.syncOpCancel != nil, ctrl.SyncState.KeyUnlocked, ctrl.SyncState.StatusText, ctrl.Toast)
+	}
+
+	// Release newer SyncNowAsync and verify it finishes cleanly.
+	close(releasePull)
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.LastRecord.Outcome == "success" && len(ctrl.Connections) == 1
+	}, "newer SyncNowAsync finishes cleanly")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || ctrl.SyncState.StatusIsError {
+		t.Fatalf("newer SyncNowAsync failed unexpectedly: err=%v status=%q toast=%+v",
+			ctrl.SyncState.StatusIsError, ctrl.SyncState.StatusText, ctrl.Toast)
+	}
+}
+
+func TestMobileSyncAsyncOverlappingRefreshAndInteractiveErrors(t *testing.T) {
+	const (
+		userID   = "user-overlap-1"
+		email    = "overlap@example.test"
+		password = "OverlapPass#2026"
+	)
+
+	var (
+		blockSnaps   atomic.Bool
+		stallSnaps   atomic.Bool
+		snapsEntered = make(chan struct{}, 4)
+		snapsDone    = make(chan struct{}, 4)
+		releaseSnaps = make(chan struct{})
+	)
+	baseCloud := newMockMewoCloudServer(t, userID, email, password)
+	seedDesktopSyncHost(t, baseCloud.srv.URL, userID, email, password, core.Connection{
+		Name: "快照主机", Host: "198.51.100.210", Port: 22, Username: "ops", AuthType: core.AuthPassword,
+	})
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshots" {
+			if stallSnaps.Load() {
+				select {
+				case <-time.After(300 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if blockSnaps.Load() {
+				select {
+				case snapsEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseSnaps:
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		baseCloud.handle(w, r)
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshots" {
+			select {
+			case snapsDone <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer proxySrv.Close()
+
+	ctrl := newTestController(t)
+	q := attachAsyncUIQueue(ctrl)
+	ctrl.SyncState.AuthEndpoint = proxySrv.URL
+	ctrl.OpenMewoCloudAuthSheet(false)
+	q.drainUntil(t, 3*time.Second, func() bool { return !ctrl.SyncState.AuthConfigLoading }, "auth config")
+	ctrl.SyncState.AuthEmail = email
+	ctrl.SyncState.AuthPassword = password
+	ctrl.SubmitMewoCloudAuthAsync()
+	q.drainUntil(t, 5*time.Second, func() bool { return ctrl.SyncState.SignedIn && !ctrl.SyncState.Busy }, "login")
+	q.drainAll()
+
+	// 1. Overlapping RefreshSyncStatusAsync under the SAME syncEpoch:
+	// Refresh #1 finishes and queues its callback; Refresh #2 starts (blocked) before #1 drains.
+	for len(snapsDone) > 0 {
+		<-snapsDone
+	}
+	ctrl.SyncState.Snapshots = nil
+	epochBefore := ctrl.syncEpoch
+	ctrl.RefreshSyncStatusAsync()
+	select {
+	case <-snapsDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for refresh #1 snapshots")
+	}
+	ctrl.syncWorkerMu.Lock()
+	ctrl.syncWorkerMu.Unlock()
+	q.waitPending(t, 5*time.Second, 1, "refresh #1 callback queued")
+	staleRefresh1 := q.takeAll()
+
+	blockSnaps.Store(true)
+	ctrl.RefreshSyncStatusAsync()
+	if ctrl.syncEpoch != epochBefore {
+		t.Fatalf("expected overlapping RefreshSyncStatusAsync to share syncEpoch %d, got %d", epochBefore, ctrl.syncEpoch)
+	}
+	select {
+	case <-snapsEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for refresh #2 to enter snapshots")
+	}
+	// Draining refresh #1's stale callback must NOT nil refresh #2's syncRefreshCancel or apply stale snapshots.
+	for _, fn := range staleRefresh1 {
+		fn()
+	}
+	if ctrl.syncRefreshCancel == nil {
+		t.Fatal("stale refresh #1 callback nil'd refresh #2's syncRefreshCancel under same syncEpoch")
+	}
+	if len(ctrl.SyncState.Snapshots) != 0 {
+		t.Fatalf("stale refresh #1 callback applied snapshots while refresh #2 is active: %+v", ctrl.SyncState.Snapshots)
+	}
+	close(releaseSnaps)
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return ctrl.syncRefreshCancel == nil && len(ctrl.SyncState.Snapshots) > 0
+	}, "refresh #2 completes and applies snapshots")
+
+	// 2. Interactive RefreshSnapshotsAsync timeout clears syncRefreshCancel & surfaces SnapshotsError (not "暂无云端快照").
+	ctrl.SyncState.Snapshots = nil
+	ctrl.SyncState.SnapshotsOpen = true
+	ctrl.syncRefreshTimeout = 40 * time.Millisecond
+	blockSnaps.Store(false)
+	stallSnaps.Store(true)
+	ctrl.RefreshSnapshotsAsync()
+	if !ctrl.SyncState.SnapshotsLoading {
+		t.Fatal("expected SnapshotsLoading=true when RefreshSnapshotsAsync starts")
+	}
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.SnapshotsLoading && ctrl.syncRefreshCancel == nil
+	}, "RefreshSnapshotsAsync timeout cleans up")
+	const wantTimeoutMsg = "同步请求超时，请检查网络后重试"
+	if ctrl.SyncState.SnapshotsError != wantTimeoutMsg {
+		t.Fatalf("expected SnapshotsError=%q, got %q", wantTimeoutMsg, ctrl.SyncState.SnapshotsError)
+	}
+	ctrl.ActiveTab = TabSettings
+	tt := ui.NewTester(ctrl.View, 390, 844)
+	tt.Frame()
+	if got := joinedTexts(tt); !strings.Contains(got, wantTimeoutMsg) || strings.Contains(got, "暂无云端快照") {
+		t.Fatalf("snapshots sheet should show timeout error instead of empty state, got: %s", got)
+	}
+
+	// Recover server and verify RefreshSnapshotsAsync clears SnapshotsError and loads snapshots.
+	stallSnaps.Store(false)
+	ctrl.syncRefreshTimeout = 0
+	ctrl.RefreshSnapshotsAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.SnapshotsLoading && ctrl.syncRefreshCancel == nil && len(ctrl.SyncState.Snapshots) > 0
+	}, "RefreshSnapshotsAsync recovers")
+	if ctrl.SyncState.SnapshotsError != "" {
+		t.Fatalf("expected SnapshotsError cleared on success, got %q", ctrl.SyncState.SnapshotsError)
+	}
+
+	// 3. BioGateLocked blocks RefreshSyncStatusAsync, and CheckBiometricAvailabilityAsync restores sync when biometrics unavailable.
+	ctrl.VaultState.BioGateLocked = true
+	ctrl.syncVaultLocked()
+	ctrl.RefreshSyncStatusAsync()
+	if ctrl.syncRefreshCancel != nil {
+		t.Fatal("RefreshSyncStatusAsync should not start while BioGateLocked is true")
+	}
+	ctrl.Bio = &mockBiometric{kind: biometrics.None}
+	ctrl.CheckBiometricAvailabilityAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.VaultState.BioGateLocked && ctrl.syncEngine != nil && ctrl.SyncState.KeyUnlocked && ctrl.syncRefreshCancel == nil
+	}, "BioGateLocked clear restores syncEngine and refreshes status")
+
+	// 4. Cold-start BioGateLocked=true with already-initialized non-nil syncEngine still triggers RefreshSyncStatusAsync on dismiss.
+	ctrl.VaultState.BioGateLocked = true
+	ctrl.SyncState.Snapshots = nil
+	if ctrl.syncEngine == nil {
+		t.Fatal("expected non-nil syncEngine for cold-start BioGateLocked test")
+	}
+	ctrl.CheckBiometricAvailabilityAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.VaultState.BioGateLocked && len(ctrl.SyncState.Snapshots) > 0 && ctrl.syncRefreshCancel == nil
+	}, "cold-start BioGateLocked dismissal with non-nil syncEngine triggers RefreshSyncStatusAsync")
+}
+
+func TestMobileSyncAsyncFetchConfigTimeoutAndCancel(t *testing.T) {
+	var (
+		mode     atomic.Int32 // 0=stall, 1=404
+		entered  = make(chan struct{}, 4)
+		release  = make(chan struct{})
+		opened   atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/v1/auth/config":
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			if mode.Load() == 0 {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":{"code":"not_found"}}`)
+		case "POST /api/v1/auth/captcha/challenge":
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"challenge_id":"ch-fallback-1","expires_in_sec":300}`)
+		case "GET /api/v1/auth/captcha/status":
+			fmt.Fprint(w, `{"status":"pending"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctrl := newTestController(t)
+	q := attachAsyncUIQueue(ctrl)
+	ctrl.SyncState.AuthEndpoint = srv.URL
+	ctrl.SyncState.AuthSheetOpen = true
+	ctrl.openAuthURL = func(string) error {
+		opened.Add(1)
+		return nil
+	}
+
+	// 1. Timeout (DeadlineExceeded): clears AuthInAppCaptcha and surfaces AuthError without falling back to broken endpoint.
+	ctrl.mobileAuthTimeout = 40 * time.Millisecond
+	mode.Store(0)
+	ctrl.fetchMobileConfigAndBeginCaptcha("login")
+	if ctrl.SyncState.AuthInAppCaptcha == nil {
+		t.Fatal("expected AuthInAppCaptcha pending during config fetch")
+	}
+	q.drainUntil(t, 3*time.Second, func() bool {
+		return ctrl.SyncState.AuthInAppCaptcha == nil && ctrl.SyncState.AuthError != ""
+	}, "fetchMobileConfigAndBeginCaptcha timeout clears spinner and sets AuthError")
+	if ctrl.SyncState.AuthCaptcha != nil || opened.Load() != 0 {
+		t.Fatalf("timeout should not retry broken endpoint via browser captcha, captcha=%v opened=%d",
+			ctrl.SyncState.AuthCaptcha != nil, opened.Load())
+	}
+	if !strings.Contains(ctrl.SyncState.AuthError, "无法连接云端服务") {
+		t.Fatalf("unexpected timeout AuthError: %q", ctrl.SyncState.AuthError)
+	}
+
+	// 2. Explicit Cancel (Canceled): early-returns cleanly with no AuthError and no browser fallback.
+	for len(entered) > 0 {
+		<-entered
+	}
+	ctrl.mobileAuthTimeout = 5 * time.Second
+	ctrl.SyncState.AuthError = ""
+	ctrl.fetchMobileConfigAndBeginCaptcha("login")
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for auth/config request")
+	}
+	ctrl.CancelMobileCaptcha()
+	time.Sleep(40 * time.Millisecond)
+	q.drainAll()
+	if ctrl.SyncState.AuthInAppCaptcha != nil || ctrl.SyncState.AuthCaptcha != nil || ctrl.SyncState.AuthError != "" {
+		t.Fatalf("canceled config fetch left stale state: inApp=%v cap=%v err=%q",
+			ctrl.SyncState.AuthInAppCaptcha != nil, ctrl.SyncState.AuthCaptcha != nil, ctrl.SyncState.AuthError)
+	}
+
+	// 3. 404 (ErrRemoteNotFound): falls back to browser captcha; closing sheet cancels wait cleanly via acceptMobileCaptchaTicket.
+	mode.Store(1)
+	ctrl.fetchMobileConfigAndBeginCaptcha("login")
+	q.drainUntil(t, 3*time.Second, func() bool {
+		return ctrl.SyncState.AuthInAppCaptcha == nil && ctrl.SyncState.AuthCaptcha != nil && ctrl.SyncState.AuthCaptcha.challengeID == "ch-fallback-1"
+	}, "404 fallback opens browser captcha")
+	capCtx := ctrl.SyncState.AuthCaptcha.ctx
+	ctrl.SyncState.AuthSheetOpen = false
+	if ctrl.acceptMobileCaptchaTicket("ch-fallback-1", "some-ticket") {
+		t.Fatal("expected acceptMobileCaptchaTicket to reject when AuthSheetOpen=false")
+	}
+	if ctrl.SyncState.AuthCaptcha != nil || capCtx.Err() == nil {
+		t.Fatal("expected acceptMobileCaptchaTicket with closed sheet to cancel AuthCaptcha cleanly")
+	}
+	close(release)
+}
+
+func TestMobileSyncAsyncCloseCancelsContextsViaDefer(t *testing.T) {
+	const (
+		userID   = "user-close-1"
+		email    = "close@example.test"
+		password = "ClosePass#2026"
+	)
+
+	var (
+		pullEntered = make(chan struct{}, 2)
+		pullCtxCh   = make(chan context.Context, 2)
+		releasePull = make(chan struct{})
+	)
+	baseCloud := newMockMewoCloudServer(t, userID, email, password)
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/sync/pull" {
+			// Drain POST body so net/http's HTTP/1.1 server starts its background
+			// reader and cancels r.Context() promptly when the client closes.
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case pullEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case pullCtxCh <- r.Context():
+			default:
+			}
+			select {
+			case <-releasePull:
+				return
+			case <-r.Context().Done():
+				return
+			}
+		}
+		baseCloud.handle(w, r)
+	}))
+	defer proxySrv.Close()
+	defer close(releasePull)
+
+	ctrl := newTestController(t)
+	q := attachAsyncUIQueue(ctrl)
+	ctrl.SyncState.AuthEndpoint = proxySrv.URL
+	ctrl.OpenMewoCloudAuthSheet(false)
+	q.drainUntil(t, 3*time.Second, func() bool { return !ctrl.SyncState.AuthConfigLoading }, "auth config")
+	ctrl.SyncState.AuthEmail = email
+	ctrl.SyncState.AuthPassword = password
+	ctrl.SubmitMewoCloudAuthAsync()
+	q.drainUntil(t, 5*time.Second, func() bool { return ctrl.SyncState.SignedIn && !ctrl.SyncState.Busy }, "login")
+	q.drainAll()
+
+	// Start SyncNowAsync, wait until it enters server, then Close() controller.
+	ctrl.SyncNowAsync()
+	select {
+	case <-pullEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SyncNowAsync pull")
+	}
+	reqCtx := <-pullCtxCh
+	ctrl.Close()
+
+	// Request context must be canceled promptly by Close() before releasePull closes.
+	select {
+	case <-reqCtx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected Close() to cancel in-flight sync request context")
+	}
+
+	// Verify postUI & finishSyncOp return false after Close() so worker defer cancels opCtx/refreshCtx cleanly.
+	opCtx, opCancel := context.WithCancel(context.Background())
+	posted := false
+	func() {
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
+		posted = ctrl.finishSyncOp(ctrl.syncEpoch, opCtx, opCancel, func() {
+			t.Error("finishSyncOp callback must not execute after Close()")
+		})
+	}()
+	if posted {
+		t.Fatal("expected finishSyncOp to return false after Close()")
+	}
+	if opCtx.Err() == nil {
+		t.Fatal("expected worker defer to cancel opCtx when postUI returns false")
+	}
+
+	refCtx, refCancel := context.WithCancel(context.Background())
+	refPosted := false
+	func() {
+		defer func() {
+			if !refPosted {
+				refCancel()
+			}
+		}()
+		refPosted = ctrl.postUI(func() {
+			t.Error("postUI callback must not execute after Close()")
+		})
+	}()
+	if refPosted || refCtx.Err() == nil {
+		t.Fatalf("expected postUI=false and refCtx canceled after Close(), posted=%v err=%v", refPosted, refCtx.Err())
+	}
+}
+
+func TestMobileSyncAsyncAutoPrepareKeyAndConflictStatusPreserved(t *testing.T) {
+	const (
+		userID   = "user-prep-1"
+		email    = "prep@example.test"
+		password = "PrepPass#2026"
+	)
+	ctx := context.Background()
+	cloud := newMockMewoCloudServer(t, userID, email, password)
+
+	// Seed a desktop client & host.
+	deskDir := t.TempDir()
+	deskStore, err := storage.Open(ctx, filepath.Join(deskDir, "desk.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = deskStore.Close() })
+	deskVault := vault.New()
+	deskMeta, err := deskVault.InitDeviceMode(deskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := deskStore.SaveVaultMeta(ctx, deskMeta); err != nil {
+		t.Fatal(err)
+	}
+	deskConn, err := deskStore.SaveConnection(ctx, core.Connection{
+		Name: "自动解锁测试机", Host: "203.0.113.220", Port: 22, Username: "ops", AuthType: core.AuthPassword,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deskCloud, err := mewosync.NewMewoCloudProvider(cloud.srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deskCloud.SetSession(mewosync.AuthSession{
+		AccessToken: "acc-desk-prep", RefreshToken: "ref-desk-prep", DeviceID: "dev-desk-prep",
+		User: mewosync.AccountUser{ID: userID, Email: email},
+	})
+	deskEng := mewosync.NewEngine(deskStore, deskVault, mewosync.SyncConfig{
+		Backend: mewosync.BackendMewoCloud, DeviceID: "dev-desk-prep",
+		MewoCloud: mewosync.MewoCloudConfig{Endpoint: cloud.srv.URL, UserID: userID, UserEmail: email},
+	}, deskCloud)
+	if _, err := deskEng.Initialize(ctx, desktopMewoCloudWrappingKey(password, userID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deskEng.SyncWithSnapshot(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := newTestController(t)
+	q := attachAsyncUIQueue(ctrl)
+	ctrl.SyncState.AuthEndpoint = cloud.srv.URL
+	ctrl.OpenMewoCloudAuthSheet(false)
+	q.drainUntil(t, 3*time.Second, func() bool { return !ctrl.SyncState.AuthConfigLoading }, "auth config")
+	ctrl.SyncState.AuthEmail = email
+	ctrl.SyncState.AuthPassword = password
+	ctrl.SubmitMewoCloudAuthAsync()
+	q.drainUntil(t, 5*time.Second, func() bool { return ctrl.SyncState.SignedIn && !ctrl.SyncState.Busy }, "login")
+
+	// Initial sync pulls deskConn.
+	ctrl.SyncNowAsync()
+	q.drainUntil(t, 5*time.Second, func() bool { return !ctrl.SyncState.Busy && len(ctrl.Connections) == 1 }, "initial sync")
+	q.drainUntil(t, 3*time.Second, func() bool { return ctrl.syncRefreshCancel == nil }, "follow-up refresh")
+
+	// 1. Delete cached DEK secret & set KeyUnlocked=false, then CreateSyncSnapshotAsync auto-unlocks via prepareSyncKey.
+	if err := ctrl.Store.DeleteSecret(ctx, "mewossh.sync.dek", core.SecretSyncKeyMaterial); err != nil {
+		t.Fatalf("DeleteSecret cached DEK: %v", err)
+	}
+	ctrl.SyncState.KeyUnlocked = false
+	ctrl.Toast = nil
+	ctrl.CreateSyncSnapshotAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.KeyUnlocked && ctrl.Toast != nil && strings.Contains(ctrl.Toast.Text, "已创建云端快照")
+	}, "CreateSyncSnapshotAsync auto-unlocks sync key")
+	q.drainUntil(t, 3*time.Second, func() bool { return ctrl.syncRefreshCancel == nil }, "refresh after snapshot")
+
+	// 2. Generate a conflict, run SyncNowAsync + its follow-up RefreshSyncStatusAsync, and verify conflict StatusText is NOT wiped!
+	localConn := ctrl.Connections[0]
+	localConn.Name = "本地改动"
+	if _, err := ctrl.Store.SaveConnection(ctx, localConn); err != nil {
+		t.Fatal(err)
+	}
+	deskConn.Name = "远端改动"
+	if _, err := deskStore.SaveConnection(ctx, deskConn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deskEng.SyncWithSnapshot(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl.SyncNowAsync()
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && len(ctrl.SyncState.Conflicts) == 1
+	}, "SyncNowAsync surfaces conflict")
+	// Drain the follow-up RefreshSyncStatusAsync triggered by SyncNowAsync's conflict branch.
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return ctrl.syncRefreshCancel == nil
+	}, "follow-up RefreshSyncStatusAsync finishes after conflict")
+	if !ctrl.SyncState.StatusIsError || !strings.Contains(ctrl.SyncState.StatusText, "待合并 1 项") {
+		t.Fatalf("follow-up RefreshSyncStatusAsync wiped conflict StatusText: isErr=%v status=%q",
+			ctrl.SyncState.StatusIsError, ctrl.SyncState.StatusText)
+	}
+
+	// 3. Wipe cached DEK again & set KeyUnlocked=false, then ResolveSyncConflictAsync auto-unlocks via prepareSyncKey.
+	if err := ctrl.Store.DeleteSecret(ctx, "mewossh.sync.dek", core.SecretSyncKeyMaterial); err != nil {
+		t.Fatalf("DeleteSecret cached DEK 2: %v", err)
+	}
+	ctrl.SyncState.KeyUnlocked = false
+	conflictID := ctrl.SyncState.Conflicts[0].ID
+	ctrl.Toast = nil
+	ctrl.ResolveSyncConflictAsync(conflictID, mewosync.ResolveUseRemote)
+	q.drainUntil(t, 5*time.Second, func() bool {
+		return !ctrl.SyncState.Busy && ctrl.SyncState.KeyUnlocked && len(ctrl.SyncState.Conflicts) == 0
+	}, "ResolveSyncConflictAsync auto-unlocks sync key and resolves conflict")
+	if ctrl.Toast == nil || ctrl.Toast.IsError || !strings.Contains(ctrl.Toast.Text, "已处理同步冲突") {
+		t.Fatalf("ResolveSyncConflictAsync toast mismatch: %+v", ctrl.Toast)
+	}
+
+	// 4. Verify applyPreparedSyncKeyResult separates prepErr from opErr cleanly.
+	ctrl.SyncState.KeyInitialized = false
+	ctrl.SyncState.KeyUnlocked = false
+	ctrl.applyPreparedSyncKeyResult(syncKeyPrepResult{ran: true, inited: true, unlocked: true, err: nil}, context.DeadlineExceeded)
+	if !ctrl.SyncState.KeyInitialized || !ctrl.SyncState.KeyUnlocked {
+		t.Fatalf("prep OK + non-key op error should still reflect unlocked key: init=%v unlock=%v",
+			ctrl.SyncState.KeyInitialized, ctrl.SyncState.KeyUnlocked)
+	}
+	ctrl.applyPreparedSyncKeyResult(syncKeyPrepResult{ran: true, inited: true, unlocked: true, err: nil}, mewosync.ErrSyncKeyLocked)
+	if !ctrl.SyncState.KeyInitialized || ctrl.SyncState.KeyUnlocked {
+		t.Fatalf("op returning ErrSyncKeyLocked must force KeyUnlocked=false: init=%v unlock=%v",
+			ctrl.SyncState.KeyInitialized, ctrl.SyncState.KeyUnlocked)
+	}
 }

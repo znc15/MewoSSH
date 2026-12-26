@@ -391,6 +391,10 @@ func (c *Controller) renderLockOverlay(u *ui.Context, p theme.Palette) {
 							} else {
 								if mPrimaryBtn(u, p, "unlock-gate-continue", "继续进入", false).FillWidth().Clicked() {
 									c.VaultState.BioGateLocked = false
+									if c.syncEngine == nil {
+										c.LoadSyncState(c.ctx)
+									}
+									c.RefreshSyncStatusAsync()
 								}
 							}
 						})

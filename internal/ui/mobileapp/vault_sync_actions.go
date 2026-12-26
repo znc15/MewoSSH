@@ -713,8 +713,12 @@ func (c *Controller) CheckBiometricAvailabilityAsync() {
 			c.VaultState.BioKind = kind
 			c.VaultState.BioAvailable = err == nil && kind != biometrics.None
 			// Prevent permanent lockout if biometrics were disabled or unsupported on Android 8.x.
-			if !c.VaultState.BioAvailable && !c.VaultState.Locked {
+			if !c.VaultState.BioAvailable && !c.VaultState.Locked && c.VaultState.BioGateLocked {
 				c.VaultState.BioGateLocked = false
+				if c.syncEngine == nil {
+					c.LoadSyncState(c.ctx)
+				}
+				c.RefreshSyncStatusAsync()
 			}
 		})
 	}()
@@ -1045,6 +1049,7 @@ func (c *Controller) cancelSyncRefresh() {
 		c.syncRefreshCancel()
 		c.syncRefreshCancel = nil
 	}
+	c.SyncState.SnapshotsLoading = false
 }
 
 func (c *Controller) cancelSyncOperations() {
@@ -1065,6 +1070,24 @@ func (c *Controller) beginSyncOperation() (epoch uint64, ctx context.Context, ca
 	return epoch, ctx, cancel
 }
 
+func (c *Controller) finishSyncOp(epoch uint64, opCtx context.Context, opCancel context.CancelFunc, fn func()) bool {
+	return c.postUI(func() {
+		canceled := opCtx.Err() != nil
+		opCancel()
+		if c.syncEpoch != epoch {
+			return
+		}
+		c.SyncState.Busy = false
+		c.syncOpCancel = nil
+		if canceled || c.Vault.IsLocked() {
+			return
+		}
+		if fn != nil {
+			fn()
+		}
+	})
+}
+
 func (c *Controller) syncVaultLocked() {
 	c.cancelSyncOperations()
 	c.syncEpoch++
@@ -1076,6 +1099,8 @@ func (c *Controller) syncVaultLocked() {
 	c.SyncState.PendingLocal = 0
 	c.SyncState.Conflicts = nil
 	c.SyncState.Snapshots = nil
+	c.SyncState.SnapshotsLoading = false
+	c.SyncState.SnapshotsError = ""
 	c.SyncState.pendingPKCE = mobileSyncPKCE{}
 	c.SyncState.Busy = false
 	c.SyncState.StatusText = ""
@@ -1135,6 +1160,8 @@ func (c *Controller) LoadSyncState(ctx context.Context) {
 		c.SyncState.KeyInitialized = false
 		c.SyncState.KeyUnlocked = false
 		c.SyncState.Snapshots = nil
+		c.SyncState.SnapshotsLoading = false
+		c.SyncState.SnapshotsError = ""
 		c.SyncState.PendingLocal = 0
 		c.SyncState.RemoteRev = 0
 		c.SyncState.StatusText = ""
@@ -1158,6 +1185,8 @@ func (c *Controller) LoadSyncState(ctx context.Context) {
 		c.SyncState.KeyInitialized = false
 		c.SyncState.KeyUnlocked = false
 		c.SyncState.Snapshots = nil
+		c.SyncState.SnapshotsLoading = false
+		c.SyncState.SnapshotsError = ""
 		c.SyncState.PendingLocal = 0
 		if err == nil {
 			c.SyncState.StatusText = ""
@@ -1362,11 +1391,21 @@ func mobileSyncErrorText(backend mewosync.BackendMode, err error) string {
 	if err == nil {
 		return ""
 	}
-	if errors.Is(err, mewosync.ErrSyncKeyLocked) || errors.Is(err, mewosync.ErrUnlockFailed) {
+	switch {
+	case errors.Is(err, mewosync.ErrSyncKeyLocked), errors.Is(err, mewosync.ErrUnlockFailed):
 		if backend == mewosync.BackendMewoCloud {
 			return "当前设备缺少账号同步凭据，请退出后使用邮箱与密码重新登录"
 		}
 		return "当前设备缺少原同步凭据，请重新填写存储密钥或检查远端配置"
+	case errors.Is(err, mewosync.ErrUnauthorized):
+		if backend == mewosync.BackendMewoCloud {
+			return "MewoCloud 登录已失效，请退出后重新登录"
+		}
+		return "远端认证已失效，请检查凭据后重试"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "同步请求超时，请检查网络后重试"
+	case errors.Is(err, vault.ErrVaultLocked):
+		return "请先解锁保险箱"
 	}
 	msg := vault.SanitizeLogText(err.Error())
 	return strings.TrimPrefix(msg, "sync: ")
@@ -1468,17 +1507,38 @@ func (c *Controller) buildSyncRemote(ctx context.Context, cfg mewosync.SyncConfi
 }
 
 func (c *Controller) RefreshSyncStatusAsync() {
-	if c.SyncState.Busy || c.syncEngine == nil || c.syncRemote == nil || c.Vault.IsLocked() {
+	c.refreshSyncStatusAsync(false)
+}
+
+func (c *Controller) RefreshSnapshotsAsync() {
+	c.refreshSyncStatusAsync(true)
+}
+
+func (c *Controller) refreshSyncStatusAsync(interactive bool) {
+	if c.SyncState.Busy || c.syncEngine == nil || c.syncRemote == nil || c.IsLockScreenVisible() {
 		return
 	}
 	c.cancelSyncRefresh()
 	epoch := c.syncEpoch
 	eng := c.syncEngine
 	cfg := c.SyncState.Config
-	ctx, cancel := context.WithTimeout(c.ctx, 20*time.Second)
-	c.syncRefreshCancel = cancel
+	timeout := c.syncRefreshTimeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	if interactive {
+		c.SyncState.SnapshotsLoading = true
+		c.SyncState.SnapshotsError = ""
+	}
+	refreshCtx, refreshCancel := context.WithCancel(c.ctx)
+	c.syncRefreshCancel = refreshCancel
 	go func() {
-		defer cancel()
+		posted := false
+		defer func() {
+			if !posted {
+				refreshCancel()
+			}
+		}()
 		var (
 			inited, unlocked bool
 			keyErr           error
@@ -1486,47 +1546,58 @@ func (c *Controller) RefreshSyncStatusAsync() {
 			conflicts        []storage.SyncConflict
 			conflictsErr     error
 			snaps            []mewosync.SnapshotMeta
+			snapsErr         error
 			snapsOK          bool
 			sState           storage.SyncState
 			sStateErr        error
+			workErr          error
 			aborted          bool
 		)
 		func() {
 			c.syncWorkerMu.Lock()
 			defer c.syncWorkerMu.Unlock()
-			if ctx.Err() != nil || c.Vault.IsLocked() {
+			workCtx, workCancel := context.WithTimeout(refreshCtx, timeout)
+			defer workCancel()
+			if refreshCtx.Err() != nil || c.Vault.IsLocked() {
 				aborted = true
 				return
 			}
-			inited, unlocked, keyErr = c.prepareSyncKey(ctx, cfg, eng, "")
-			if ctx.Err() != nil || c.Vault.IsLocked() {
+			inited, unlocked, keyErr = c.prepareSyncKey(workCtx, cfg, eng, "")
+			if refreshCtx.Err() != nil || c.Vault.IsLocked() {
 				aborted = true
 				return
 			}
-			if unlocked {
-				pending, _ = eng.PendingLocalChanges(ctx)
+			if unlocked && workCtx.Err() == nil {
+				pending, _ = eng.PendingLocalChanges(workCtx)
 			}
-			conflicts, conflictsErr = eng.ListConflicts(ctx)
-			if unlocked {
-				if s, err := eng.ListSnapshots(ctx); err == nil {
-					snaps = s
-					snapsOK = true
-				}
+			if workCtx.Err() == nil {
+				conflicts, conflictsErr = eng.ListConflicts(workCtx)
 			}
-			sState, sStateErr = c.Store.LoadSyncState(ctx)
+			if unlocked && workCtx.Err() == nil {
+				snaps, snapsErr = eng.ListSnapshots(workCtx)
+				snapsOK = snapsErr == nil
+			}
+			if workCtx.Err() == nil {
+				sState, sStateErr = c.Store.LoadSyncState(workCtx)
+			}
+			workErr = workCtx.Err()
 		}()
-		if aborted || ctx.Err() != nil {
+		if aborted || refreshCtx.Err() != nil {
 			return
 		}
-		c.PostUI(func() {
-			if ctx.Err() != nil || c.syncEpoch != epoch || c.syncEngine != eng || c.Vault.IsLocked() {
+		posted = c.postUI(func() {
+			canceled := refreshCtx.Err() != nil
+			refreshCancel()
+			if canceled || c.syncEpoch != epoch || c.syncEngine != eng || c.IsLockScreenVisible() {
 				return
 			}
+			c.syncRefreshCancel = nil
+			c.SyncState.SnapshotsLoading = false
 			if keyErr == nil || errors.Is(keyErr, mewosync.ErrSyncKeyLocked) {
 				c.SyncState.KeyInitialized = inited
 				c.SyncState.KeyUnlocked = unlocked
 			}
-			if sStateErr == nil {
+			if sStateErr == nil && workErr == nil {
 				if isAssociatedSyncBackend(sState.Backend) {
 					c.SyncState.AssociatedBackend = sState.Backend
 				} else {
@@ -1534,18 +1605,33 @@ func (c *Controller) RefreshSyncStatusAsync() {
 				}
 				c.SyncState.RemoteRev = sState.ServerRev
 			}
-			if unlocked {
+			if unlocked && workErr == nil {
 				c.SyncState.PendingLocal = pending
 			}
-			if conflictsErr == nil {
+			if conflictsErr == nil && workErr == nil {
 				c.SyncState.Conflicts = conflicts
 			}
 			if snapsOK {
 				c.SyncState.Snapshots = snaps
+				c.SyncState.SnapshotsError = ""
+			} else if interactive || c.SyncState.SnapshotsOpen {
+				snapFail := snapsErr
+				if snapFail == nil {
+					snapFail = keyErr
+				}
+				if snapFail == nil {
+					snapFail = workErr
+				}
+				if snapFail != nil {
+					c.SyncState.SnapshotsError = mobileSyncErrorText(cfg.Backend, snapFail)
+				}
 			}
-			if keyErr == nil {
-				c.SyncState.StatusText = ""
-				c.SyncState.StatusIsError = false
+			if keyErr == nil && workErr == nil && len(c.SyncState.Conflicts) == 0 {
+				if !c.SyncState.StatusIsError ||
+					(unlocked && c.SyncState.StatusText == mobileSyncErrorText(cfg.Backend, mewosync.ErrSyncKeyLocked)) {
+					c.SyncState.StatusText = ""
+					c.SyncState.StatusIsError = false
+				}
 			}
 		})
 	}()
@@ -1561,7 +1647,12 @@ func (c *Controller) SwitchSyncBackendAsync(mode mewosync.BackendMode) {
 	}
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var err error
 		var errPrefix string
 		aborted := false
@@ -1597,15 +1688,7 @@ func (c *Controller) SwitchSyncBackendAsync(mode mewosync.BackendMode) {
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
-				return
-			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.Vault.IsLocked() {
-				return
-			}
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 			if err != nil {
 				c.Notify(errPrefix+mobileSyncErrorText(mode, err), true)
 				return
@@ -1625,7 +1708,12 @@ func (c *Controller) DetachSyncAsync() {
 	cfg := c.SyncState.Config
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var err error
 		var errPrefix string
 		aborted := false
@@ -1651,15 +1739,7 @@ func (c *Controller) DetachSyncAsync() {
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
-				return
-			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.Vault.IsLocked() {
-				return
-			}
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 			if err != nil {
 				c.Notify(errPrefix+mobileSyncErrorText(cfg.Backend, err), true)
 				return
@@ -1924,7 +2004,11 @@ func (c *Controller) startMobileCaptchaForAction(action string) {
 func (c *Controller) fetchMobileConfigAndBeginCaptcha(action string) {
 	c.CancelMobileCaptcha()
 	ep := c.mewoCloudEndpoint()
-	ctx, cancel := context.WithTimeout(c.ctx, 8*time.Second)
+	timeout := c.mobileAuthTimeout
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
 	wait := &mobileInAppCaptcha{action: action, cancel: cancel}
 	c.SyncState.AuthInAppCaptcha = wait
 	c.SyncState.AuthError = ""
@@ -1934,10 +2018,11 @@ func (c *Controller) fetchMobileConfigAndBeginCaptcha(action string) {
 		if err == nil {
 			cfg, err = cloud.GetAuthConfig(ctx)
 		}
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return
 		}
-		c.PostUI(func() {
+		if !c.postUI(func() {
+			cancel()
 			if c.SyncState.AuthInAppCaptcha != wait {
 				return
 			}
@@ -1947,8 +2032,14 @@ func (c *Controller) fetchMobileConfigAndBeginCaptcha(action string) {
 				c.beginMobileInAppCaptcha(action)
 				return
 			}
-			c.beginMobileCaptcha(action)
-		})
+			if err == nil || errors.Is(err, mewosync.ErrRemoteNotFound) {
+				c.beginMobileCaptcha(action)
+				return
+			}
+			c.SyncState.AuthError = mobileCloudAuthError(err)
+		}) {
+			cancel()
+		}
 	}()
 }
 
@@ -2068,12 +2159,15 @@ func (c *Controller) beginMobileCaptcha(action string) {
 			return
 		}
 		id := ch.ChallengeID
-		c.PostUI(func() {
+		if !c.postUI(func() {
 			if c.SyncState.AuthCaptcha == wait && ctx.Err() == nil {
 				wait.challengeID = id
 				c.ReopenMobileCaptchaPage()
 			}
-		})
+		}) {
+			cancel()
+			return
+		}
 		ticker := time.NewTicker(1500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -2097,11 +2191,13 @@ func (c *Controller) beginMobileCaptcha(action string) {
 					return
 				case status.Status == "verified" && strings.TrimSpace(status.Ticket) != "":
 					ticket := strings.TrimSpace(status.Ticket)
-					c.PostUI(func() {
+					if !c.postUI(func() {
 						if c.SyncState.AuthCaptcha == wait {
 							c.acceptMobileCaptchaTicket(id, ticket)
 						}
-					})
+					}) {
+						cancel()
+					}
 					return
 				}
 			}
@@ -2133,7 +2229,7 @@ func (c *Controller) finishMobileCaptchaError(wait *mobileCaptchaWait, err error
 	if errors.Is(err, context.Canceled) {
 		return
 	}
-	c.PostUI(func() {
+	if !c.postUI(func() {
 		if c.SyncState.AuthCaptcha == wait {
 			c.CancelMobileCaptcha()
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -2142,12 +2238,21 @@ func (c *Controller) finishMobileCaptchaError(wait *mobileCaptchaWait, err error
 				c.SyncState.AuthError = mobileCloudAuthError(err)
 			}
 		}
-	})
+	}) {
+		wait.cancel()
+	}
 }
 
 func (c *Controller) acceptMobileCaptchaTicket(id, ticket string) bool {
 	wait := c.SyncState.AuthCaptcha
-	if !c.SyncState.AuthSheetOpen || wait == nil || id == "" || wait.challengeID != id || strings.TrimSpace(ticket) == "" {
+	if wait == nil {
+		return false
+	}
+	if !c.SyncState.AuthSheetOpen {
+		c.CancelMobileCaptcha()
+		return false
+	}
+	if id == "" || wait.challengeID != id || strings.TrimSpace(ticket) == "" {
 		return false
 	}
 	if wait.ctx.Err() != nil {
@@ -2179,21 +2284,18 @@ func (c *Controller) StartMewoCloudBrowserLogin(provider string) {
 	c.SyncState.AuthError = ""
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		verifier, challenge, state, err := mewosync.GeneratePKCE()
 		if opCtx.Err() != nil {
 			return
 		}
 		if err != nil {
-			c.PostUI(func() {
-				if c.syncEpoch != epoch {
-					return
-				}
-				c.SyncState.Busy = false
-				c.syncOpCancel = nil
-				if opCtx.Err() != nil || c.Vault.IsLocked() {
-					return
-				}
+			posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 				c.SyncState.AuthError = mobileCloudAuthError(err)
 			})
 			return
@@ -2209,15 +2311,7 @@ func (c *Controller) StartMewoCloudBrowserLogin(provider string) {
 		if provider != "" {
 			target = ep + "/api/v1/auth/oauth/" + provider + "/start?" + url.Values{"next": {next}}.Encode()
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
-				return
-			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.Vault.IsLocked() {
-				return
-			}
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 			c.SyncState.pendingPKCE = mobileSyncPKCE{
 				verifier:   verifier,
 				state:      state,
@@ -2228,7 +2322,7 @@ func (c *Controller) StartMewoCloudBrowserLogin(provider string) {
 			go func() {
 				if open(target) != nil {
 					c.PostUI(func() {
-						if c.syncEpoch != epoch || c.Vault.IsLocked() {
+						if c.syncEpoch != epoch || c.Vault.IsLocked() || c.SyncState.pendingPKCE.state != state {
 							return
 						}
 						c.SyncState.pendingPKCE = mobileSyncPKCE{}
@@ -2236,7 +2330,7 @@ func (c *Controller) StartMewoCloudBrowserLogin(provider string) {
 					})
 				} else {
 					c.PostUI(func() {
-						if c.syncEpoch != epoch || c.Vault.IsLocked() {
+						if c.syncEpoch != epoch || c.Vault.IsLocked() || c.SyncState.pendingPKCE.state != state {
 							return
 						}
 						c.Notify("请在浏览器中完成授权", false)
@@ -2327,7 +2421,12 @@ func (c *Controller) completeMewoCloudAuthSession(
 	c.SyncState.AuthError = ""
 
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		authCtx, authCancel := context.WithTimeout(opCtx, 20*time.Second)
 		defer authCancel()
 		cloud, err := mewosync.NewMewoCloudProvider(ep, nil)
@@ -2339,15 +2438,7 @@ func (c *Controller) completeMewoCloudAuthSession(
 			if opCtx.Err() != nil {
 				return
 			}
-			c.PostUI(func() {
-				if c.syncEpoch != epoch {
-					return
-				}
-				c.SyncState.Busy = false
-				c.syncOpCancel = nil
-				if opCtx.Err() != nil || c.Vault.IsLocked() {
-					return
-				}
+			posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 				keepPassword := false
 				var status *mewosync.HTTPError
 				if errors.As(err, &status) {
@@ -2498,15 +2589,7 @@ func (c *Controller) completeMewoCloudAuthSession(
 			return
 		}
 		if stageErr != "" {
-			c.PostUI(func() {
-				if c.syncEpoch != epoch {
-					return
-				}
-				c.SyncState.Busy = false
-				c.syncOpCancel = nil
-				if opCtx.Err() != nil || c.Vault.IsLocked() {
-					return
-				}
+			posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 				c.SyncState.AuthPassword = ""
 				c.SyncState.AuthConfirmPass = ""
 				c.SyncState.AuthError = stageErr
@@ -2514,15 +2597,7 @@ func (c *Controller) completeMewoCloudAuthSession(
 			return
 		}
 
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
-				return
-			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.Vault.IsLocked() {
-				return
-			}
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 			c.SyncState.AuthSheetOpen = false
 			c.SyncState.AuthPassword = ""
 			c.SyncState.AuthConfirmPass = ""
@@ -2573,7 +2648,12 @@ func (c *Controller) LogoutMewoCloudAsync() {
 	cfg := c.SyncState.Config
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		if cloud, ok := remote.(*mewosync.MewoCloudProvider); ok {
 			logoutCtx, cancel := context.WithTimeout(opCtx, 8*time.Second)
 			_ = cloud.Logout(logoutCtx)
@@ -2606,15 +2686,7 @@ func (c *Controller) LogoutMewoCloudAsync() {
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
-				return
-			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.Vault.IsLocked() {
-				return
-			}
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 			if err != nil {
 				c.Notify("更新同步配置失败："+mobileSyncErrorText(mewosync.BackendMewoCloud, err), true)
 				return
@@ -2673,7 +2745,12 @@ func (c *Controller) SaveS3SyncConfigAsync() {
 
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var err error
 		var errPrefix string
 		aborted := false
@@ -2728,15 +2805,7 @@ func (c *Controller) SaveS3SyncConfigAsync() {
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
-				return
-			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.Vault.IsLocked() {
-				return
-			}
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 			if err != nil {
 				msg := mobileSyncErrorText(mewosync.BackendS3, err)
 				c.SyncState.StatusText = msg
@@ -2784,7 +2853,12 @@ func (c *Controller) SaveWebDAVSyncConfigAsync() {
 
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var err error
 		var errPrefix string
 		aborted := false
@@ -2839,15 +2913,7 @@ func (c *Controller) SaveWebDAVSyncConfigAsync() {
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
-				return
-			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.Vault.IsLocked() {
-				return
-			}
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
 			if err != nil {
 				msg := mobileSyncErrorText(mewosync.BackendWebDAV, err)
 				c.SyncState.StatusText = msg
@@ -2860,6 +2926,56 @@ func (c *Controller) SaveWebDAVSyncConfigAsync() {
 			c.Notify("已保存 WebDAV 同步配置", false)
 		})
 	}()
+}
+
+type syncKeyPrepResult struct {
+	ran      bool
+	inited   bool
+	unlocked bool
+	err      error
+}
+
+func (c *Controller) runWithPreparedSyncKey(
+	ctx context.Context,
+	cfg mewosync.SyncConfig,
+	eng *mewosync.Engine,
+	needPrepare bool,
+	fn func(context.Context) error,
+) (prep syncKeyPrepResult, err error) {
+	if needPrepare {
+		prep.ran = true
+		prep.inited, prep.unlocked, prep.err = c.prepareSyncKey(ctx, cfg, eng, "")
+		err = prep.err
+	}
+	if err == nil && ctx.Err() == nil && !c.Vault.IsLocked() {
+		err = fn(ctx)
+		if errors.Is(err, mewosync.ErrSyncKeyLocked) && !prep.ran && ctx.Err() == nil && !c.Vault.IsLocked() {
+			prep.ran = true
+			prep.inited, prep.unlocked, prep.err = c.prepareSyncKey(ctx, cfg, eng, "")
+			err = prep.err
+			if err == nil && ctx.Err() == nil && !c.Vault.IsLocked() {
+				err = fn(ctx)
+			}
+		}
+	}
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return prep, err
+}
+
+func (c *Controller) applyPreparedSyncKeyResult(prep syncKeyPrepResult, opErr error) {
+	switch {
+	case errors.Is(opErr, mewosync.ErrSyncKeyLocked):
+		c.SyncState.KeyInitialized = !prep.ran || prep.inited
+		c.SyncState.KeyUnlocked = false
+	case prep.ran && prep.err == nil:
+		c.SyncState.KeyInitialized = prep.inited
+		c.SyncState.KeyUnlocked = prep.unlocked
+	case opErr == nil:
+		c.SyncState.KeyInitialized = true
+		c.SyncState.KeyUnlocked = true
+	}
 }
 
 func (c *Controller) SyncNowAsync() {
@@ -2875,13 +2991,16 @@ func (c *Controller) SyncNowAsync() {
 	c.SyncState.StatusIsError = false
 
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var (
 			res          mewosync.SyncResult
 			err          error
-			prepRan      bool
-			prepInited   bool
-			prepUnlock   bool
+			prep         syncKeyPrepResult
 			rec          SyncLastRecord
 			conflicts    []storage.SyncConflict
 			conflictsErr error
@@ -2898,23 +3017,11 @@ func (c *Controller) SyncNowAsync() {
 			}
 			ctx, cancel := context.WithTimeout(opCtx, 30*time.Second)
 			defer cancel()
-			if needPrepare {
-				prepRan = true
-				prepInited, prepUnlock, err = c.prepareSyncKey(ctx, cfg, eng, "")
-			}
-			if err == nil && ctx.Err() == nil && !c.Vault.IsLocked() {
-				res, err = eng.SyncWithSnapshot(ctx, "")
-				if errors.Is(err, mewosync.ErrSyncKeyLocked) && !prepRan && ctx.Err() == nil && !c.Vault.IsLocked() {
-					prepRan = true
-					prepInited, prepUnlock, err = c.prepareSyncKey(ctx, cfg, eng, "")
-					if err == nil && ctx.Err() == nil && !c.Vault.IsLocked() {
-						res, err = eng.SyncWithSnapshot(ctx, "")
-					}
-				}
-			}
-			if err == nil && ctx.Err() != nil {
-				err = ctx.Err()
-			}
+			prep, err = c.runWithPreparedSyncKey(ctx, cfg, eng, needPrepare, func(runCtx context.Context) error {
+				var sErr error
+				res, sErr = eng.SyncWithSnapshot(runCtx, "")
+				return sErr
+			})
 			if opCtx.Err() != nil || c.Vault.IsLocked() {
 				aborted = true
 				return
@@ -2956,26 +3063,15 @@ func (c *Controller) SyncNowAsync() {
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
-				return
-			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.syncEngine != eng || c.Vault.IsLocked() {
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
+			if c.syncEngine != eng {
 				return
 			}
 			c.SyncState.LastRecord = rec
 			if conflictsErr == nil {
 				c.SyncState.Conflicts = conflicts
 			}
-			if prepRan && (err == nil || errors.Is(err, mewosync.ErrSyncKeyLocked)) {
-				c.SyncState.KeyInitialized = prepInited
-				c.SyncState.KeyUnlocked = prepUnlock
-			} else if err == nil {
-				c.SyncState.KeyInitialized = true
-				c.SyncState.KeyUnlocked = true
-			}
+			c.applyPreparedSyncKeyResult(prep, err)
 			if sStateErr == nil {
 				if isAssociatedSyncBackend(sState.Backend) {
 					c.SyncState.AssociatedBackend = sState.Backend
@@ -3010,12 +3106,20 @@ func (c *Controller) ResolveSyncConflictAsync(id string, choice mewosync.Conflic
 		return
 	}
 	eng := c.syncEngine
-	backend := c.SyncState.Config.Backend
+	cfg := c.SyncState.Config
+	backend := cfg.Backend
+	needPrepare := !c.SyncState.KeyUnlocked
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var (
 			err          error
+			prep         syncKeyPrepResult
 			conflicts    []storage.SyncConflict
 			conflictsErr error
 			aborted      bool
@@ -3027,21 +3131,25 @@ func (c *Controller) ResolveSyncConflictAsync(id string, choice mewosync.Conflic
 				aborted = true
 				return
 			}
-			err = eng.ResolveConflict(opCtx, id, choice)
+			ctx, cancel := context.WithTimeout(opCtx, 30*time.Second)
+			defer cancel()
+			prep, err = c.runWithPreparedSyncKey(ctx, cfg, eng, needPrepare, func(runCtx context.Context) error {
+				return eng.ResolveConflict(runCtx, id, choice)
+			})
+			if opCtx.Err() != nil || c.Vault.IsLocked() {
+				aborted = true
+				return
+			}
 			conflicts, conflictsErr = eng.ListConflicts(opCtx)
 		}()
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
+			if c.syncEngine != eng {
 				return
 			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.syncEngine != eng || c.Vault.IsLocked() {
-				return
-			}
+			c.applyPreparedSyncKeyResult(prep, err)
 			if conflictsErr == nil {
 				c.SyncState.Conflicts = conflicts
 			}
@@ -3063,13 +3171,21 @@ func (c *Controller) ResolveAllSyncConflictsAsync(choice mewosync.ConflictResolu
 		return
 	}
 	eng := c.syncEngine
-	backend := c.SyncState.Config.Backend
+	cfg := c.SyncState.Config
+	backend := cfg.Backend
+	needPrepare := !c.SyncState.KeyUnlocked
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var (
 			n            int
 			err          error
+			prep         syncKeyPrepResult
 			conflicts    []storage.SyncConflict
 			conflictsErr error
 			aborted      bool
@@ -3081,21 +3197,27 @@ func (c *Controller) ResolveAllSyncConflictsAsync(choice mewosync.ConflictResolu
 				aborted = true
 				return
 			}
-			n, err = eng.ResolveAllConflicts(opCtx, choice)
+			ctx, cancel := context.WithTimeout(opCtx, 30*time.Second)
+			defer cancel()
+			prep, err = c.runWithPreparedSyncKey(ctx, cfg, eng, needPrepare, func(runCtx context.Context) error {
+				var rErr error
+				n, rErr = eng.ResolveAllConflicts(runCtx, choice)
+				return rErr
+			})
+			if opCtx.Err() != nil || c.Vault.IsLocked() {
+				aborted = true
+				return
+			}
 			conflicts, conflictsErr = eng.ListConflicts(opCtx)
 		}()
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
+			if c.syncEngine != eng {
 				return
 			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.syncEngine != eng || c.Vault.IsLocked() {
-				return
-			}
+			c.applyPreparedSyncKeyResult(prep, err)
 			if conflictsErr == nil {
 				c.SyncState.Conflicts = conflicts
 			}
@@ -3117,12 +3239,20 @@ func (c *Controller) CreateSyncSnapshotAsync() {
 		return
 	}
 	eng := c.syncEngine
-	backend := c.SyncState.Config.Backend
+	cfg := c.SyncState.Config
+	backend := cfg.Backend
+	needPrepare := !c.SyncState.KeyUnlocked
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var (
 			err     error
+			prep    syncKeyPrepResult
 			aborted bool
 		)
 		func() {
@@ -3132,21 +3262,26 @@ func (c *Controller) CreateSyncSnapshotAsync() {
 				aborted = true
 				return
 			}
+			ctx, cancel := context.WithTimeout(opCtx, 30*time.Second)
+			defer cancel()
 			label := "Android " + time.Now().Format("01-02 15:04")
-			_, err = eng.CreateSnapshot(opCtx, label)
+			prep, err = c.runWithPreparedSyncKey(ctx, cfg, eng, needPrepare, func(runCtx context.Context) error {
+				_, sErr := eng.CreateSnapshot(runCtx, label)
+				return sErr
+			})
+			if opCtx.Err() != nil || c.Vault.IsLocked() {
+				aborted = true
+				return
+			}
 		}()
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
+			if c.syncEngine != eng {
 				return
 			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.syncEngine != eng || c.Vault.IsLocked() {
-				return
-			}
+			c.applyPreparedSyncKeyResult(prep, err)
 			if err != nil {
 				msg := mobileSyncErrorText(backend, err)
 				c.SyncState.StatusText = msg
@@ -3165,12 +3300,20 @@ func (c *Controller) RestoreSyncSnapshotAsync(id string) {
 		return
 	}
 	eng := c.syncEngine
-	backend := c.SyncState.Config.Backend
+	cfg := c.SyncState.Config
+	backend := cfg.Backend
+	needPrepare := !c.SyncState.KeyUnlocked
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
-		defer opCancel()
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
 		var (
 			err     error
+			prep    syncKeyPrepResult
 			aborted bool
 		)
 		func() {
@@ -3180,20 +3323,24 @@ func (c *Controller) RestoreSyncSnapshotAsync(id string) {
 				aborted = true
 				return
 			}
-			err = eng.RestoreSnapshot(opCtx, id)
+			ctx, cancel := context.WithTimeout(opCtx, 30*time.Second)
+			defer cancel()
+			prep, err = c.runWithPreparedSyncKey(ctx, cfg, eng, needPrepare, func(runCtx context.Context) error {
+				return eng.RestoreSnapshot(runCtx, id)
+			})
+			if opCtx.Err() != nil || c.Vault.IsLocked() {
+				aborted = true
+				return
+			}
 		}()
 		if aborted {
 			return
 		}
-		c.PostUI(func() {
-			if c.syncEpoch != epoch {
+		posted = c.finishSyncOp(epoch, opCtx, opCancel, func() {
+			if c.syncEngine != eng {
 				return
 			}
-			c.SyncState.Busy = false
-			c.syncOpCancel = nil
-			if opCtx.Err() != nil || c.syncEngine != eng || c.Vault.IsLocked() {
-				return
-			}
+			c.applyPreparedSyncKeyResult(prep, err)
 			if err != nil {
 				msg := mobileSyncErrorText(backend, err)
 				c.SyncState.StatusText = msg
