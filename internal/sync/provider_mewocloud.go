@@ -150,6 +150,9 @@ func cloudHTTPError(res *http.Response, op string) *HTTPError {
 		err.Code = body.Error.Code
 		err.ServerMessage = vault.SanitizeLogText(body.Error.Message)
 	}
+	if err.Code == "" && strings.EqualFold(strings.TrimSpace(res.Header.Get("Cf-Mitigated")), "challenge") {
+		err.Code = "cloudflare_challenge"
+	}
 	return err
 }
 

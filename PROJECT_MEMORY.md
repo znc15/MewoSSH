@@ -13,3 +13,17 @@
 ## 2026-12-19 开机自启
 
 - 「设置 → 常规 → 窗口与后台驻留」通过 `internal/ui/workspace/autostart.go` 复用 `mygo.App.OpenAtLogin` 与 `SetOpenAtLogin` 接入三平台原生开机自启，默认关闭，不加入跨设备同步白名单；`--smoke-shot` 跳过原生注册，启动与打开设置时按系统真实状态对齐。
+
+## 2026-12-22 Android 手机版
+
+- 移动端目标平台为 Android，入口为 `cmd/mewossh/main_android.go`（`//go:build android`），桌面入口均加上 `//go:build !android`，保持桌面端 `CGO_ENABLED=0` 与 `-tags=mygo_nowebview` 零回归。
+- 界面层位于 `internal/ui/mobileapp/`，采用 MyGo 原生 `mygo/ui` + `mygo/ui/mobile` 五栏架构（主机、终端、文件、工具、设置），与桌面端共享全部核心包（`core`/`storage`/`vault`/`ssh`/`sftp`/`tunnel`/`monitor`/`sync`/`backup`/`theme`）。
+- 终端渲染采用离线打包嵌入的 `xterm.js`（`internal/ui/mobileapp/termweb/`，已提交 `dist/` 产物），经 JSON-safe `mygo.BindAs("MobileTerm", reg.RPC())` 与 128 KiB 环形缓冲桥接 SSH PTY，支持吸顶 `Ctrl`/`Alt` 辅助键栏、双指缩放、终端搜索、OSC 7 CWD 跟随。
+- 凭据与生物识别：`internal/vault/kek_android.go` 将默认设备 KEK 存于 Android 应用私有 FBE 沙盒 `files/device.kek`（`0600`，配合 `android:allowBackup="false"` 避免云备份与 Keystore 脱节导致的 `mygo: keystore: null`，并兼容迁移旧版可读的 `mygo.Secrets` 条目；零密文异常自动自愈，有密文时锁屏提供显式重置恢复）。同步状态共用 `mewossh.sync.last_result` 与跨后端冲突保护；手机端 MewoCloud 极验通过 `internal/ui/geetest/` 在应用内沙盒 WebView（`Untrusted: true`）直接完成并提交 Geetest v4 参数（不跳转外部浏览器），OAuth/PKCE 仍走 `mewossh://auth/callback` 深链。桌面端保持零 WebView（`-tags=mygo_nowebview`）不变。
+- 打包命令：`.\scripts\build-android.ps1 -Arch arm64 -Out "bin\android-dist"`。该脚本在 `.mygo/gradle-home` 下写入无 BOM 的 `init.d/fix-sqlite-cmake-windows.gradle` 规避上游 `mygo@v0.11.1` 在 Windows 下 SQLite CMake 反斜杠转义问题、注入 `android:allowBackup="false"`，并自动透传本机代理到 `GRADLE_OPTS`。
+
+## 2026-12-26 图标重塑与移动端云端诊断
+
+- 应用图标资产升级为「曜石底板 + 原铝猫头外壳 + 下沉式曜石终端视窗 + 翡翠光标」双源文件体系：`assets/mewossh_icon.svg`（桌面端与全端应用内图标）与 `assets/android_icon_foreground.svg`（Android 108dp 自适应前景层，缩放 0.76 落于 66dp 圆形安全区，配合 `#151820` 背景与启动页）。运行 `go generate ./assets` 同步生成 `mewossh_icon.png` 与 `android_icon_foreground.png`，并由 `assets/icons_test.go` 校验无不支持 SVG 特性且字节一致。
+- `cmd/mewossh/main_android.go` 在 `init()` 中为 Android 14+ 补充 `/apex/com.android.conscrypt/cacerts` 到 `SSL_CERT_DIR`；`internal/sync/provider_mewocloud.go` 与 `internal/ui/mobileapp/vault_sync_actions.go` 识别 Cloudflare `Cf-Mitigated: challenge` 与 HTTP 403/5xx 状态码并给出明确错误提示。
+- 手机端云端同步已与桌面端对齐无感自动密钥派生（移除全部手动「同步密钥/口令/恢复密钥」入口）：登录 MewoCloud（或保存 S3/WebDAV）时按与桌面端逐字节一致的 `HMAC-SHA256("mewossh.sync.wrap.v1\x00...")` 派生包装密钥并经本地保险箱密文持久化至 `mewossh.sync.wrap.*` 偏好，跨端自动解锁已有桌面端端到端信封；同步任务由 `syncEpoch`、`syncWorkerMu` 与 `syncVaultLocked()` 串行保护，并在坏设备保险箱重置时同步清理旧包装密钥偏好、加密冲突表与本地合并快照。

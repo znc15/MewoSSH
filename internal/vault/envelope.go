@@ -122,6 +122,11 @@ func (v *EnvelopeVault) Lock() {
 	}
 }
 
+// RemoveDeviceKEK deletes any persisted device-mode KEK for dir.
+func RemoveDeviceKEK(dir string) error {
+	return removeDeviceKEK(dir)
+}
+
 func (v *EnvelopeVault) InitDeviceMode(deviceDir string) (Meta, error) {
 	dek := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, dek); err != nil {

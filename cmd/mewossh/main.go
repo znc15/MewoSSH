@@ -1,3 +1,5 @@
+//go:build !android
+
 package main
 
 import (
@@ -34,7 +36,7 @@ const (
 	minWindowWidth  = 390
 	minWindowHeight = 520
 	appName         = "MewoSSH"
-	appVersion      = "2.0.14"
+	appVersion      = "2.0.15"
 )
 
 var smokeScenes = []string{"default", "splash", "terminal", "connecting", "hosts", "hosts-large", "split", "dual-split", "keys", "keys-dialog",

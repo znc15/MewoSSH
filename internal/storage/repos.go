@@ -112,6 +112,36 @@ func (s *Store) DeleteSecret(ctx context.Context, secretID string, kind core.Sec
 	return err
 }
 
+// CountActiveSecrets returns the number of non-deleted encrypted records in the local vault.
+func (s *Store) CountActiveSecrets(ctx context.Context) (int, error) {
+	rows, err := s.db.Query(ctx, `SELECT COUNT(*) FROM secrets WHERE deleted_at = 0`)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows.Values) == 0 || len(rows.Values[0]) == 0 {
+		return 0, nil
+	}
+	return int(asInt64(rows.Values[0][0])), nil
+}
+
+// ResetUnreadableLocalSecrets clears locally encrypted secret blobs, vault-sealed sync wrapping
+// preferences, encrypted sync conflicts, local sync merge backups, and dangling references while
+// keeping host entries, snippets, forwards, folders, known hosts, workspace layout, and other
+// preferences intact.
+func (s *Store) ResetUnreadableLocalSecrets(ctx context.Context) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.Transaction(ctx, []sqlite.Statement{
+		{SQL: `DELETE FROM secrets`},
+		{SQL: `DELETE FROM preferences WHERE key LIKE 'mewossh.sync.wrap.%'`},
+		{SQL: `DELETE FROM sync_conflicts`},
+		{SQL: `DELETE FROM workspace_snapshots WHERE id GLOB 'sync_merge_*'`},
+		{SQL: `UPDATE connections SET credential_secret_id = '', totp_secret_id = '', updated_at = ? WHERE credential_secret_id != '' OR totp_secret_id != ''`, Args: []any{now}},
+		{SQL: `UPDATE proxies SET password_secret_id = '', updated_at = ? WHERE password_secret_id != ''`, Args: []any{now}},
+		{SQL: `UPDATE ssh_keys SET deleted_at = ?, updated_at = ? WHERE deleted_at = 0`, Args: []any{now, now}},
+	})
+	return err
+}
+
 func deleteSecretStatement(secretID string, kind core.SecretKind) sqlite.Statement {
 	return sqlite.Statement{SQL: `DELETE FROM secrets WHERE id = ? AND kind = ?`, Args: []any{secretID, string(kind)}}
 }
@@ -757,6 +787,17 @@ func (s *Store) GetPreference(ctx context.Context, key string, dest any) (bool, 
 
 func (s *Store) SetPreference(ctx context.Context, key string, val any) error {
 	return s.SetPreferenceRemovingSecret(ctx, key, val, "", "")
+}
+
+func (s *Store) DeletePreference(ctx context.Context, key string) error {
+	_, err := s.db.Execute(ctx, `DELETE FROM preferences WHERE key = ?`, key)
+	return err
+}
+
+// DeleteSyncWrappingKeyPreferences removes all vault-sealed sync wrapping keys stored in preferences.
+func (s *Store) DeleteSyncWrappingKeyPreferences(ctx context.Context) error {
+	_, err := s.db.Execute(ctx, `DELETE FROM preferences WHERE key LIKE 'mewossh.sync.wrap.%'`)
+	return err
 }
 
 // SetPreferenceRemovingSecret commits a new preference and drops its old

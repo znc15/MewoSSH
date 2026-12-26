@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- 适配 108dp Android 自适应图标画布的无缝高光层（纯半透明白高光与翡翠反射，视差无接缝） -->
+    <radialGradient id="topSheen" cx="256" cy="108" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="52%" stop-color="#FFFFFF" stop-opacity="0.025"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="jadeAmbient" cx="296" cy="318" r="172" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="catShellGrad" x1="256" y1="116" x2="256" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#EDF1F7"/>
+      <stop offset="100%" stop-color="#CFD8E3"/>
+    </linearGradient>
+
+    <linearGradient id="shellRim" x1="256" y1="116" x2="256" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.9"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.25"/>
+    </linearGradient>
+
+    <linearGradient id="visorGrad" x1="256" y1="192" x2="256" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1E27"/>
+      <stop offset="42%" stop-color="#11141B"/>
+      <stop offset="100%" stop-color="#090B10"/>
+    </linearGradient>
+
+    <linearGradient id="visorSheen" x1="170" y1="192" x2="290" y2="290" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.01"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <radialGradient id="visorGlow" cx="296" cy="308" r="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="jadeGrad" x1="262" y1="297" x2="330" y2="319" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="45%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <linearGradient id="promptGrad" x1="196" y1="244" x2="238" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+
+    <radialGradient id="chinShadow" cx="256" cy="388" r="144" gradientTransform="translate(0 302.6) scale(1 0.22)" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#020305" stop-opacity="0.72"/>
+      <stop offset="58%" stop-color="#020305" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#020305" stop-opacity="0"/>
+    </radialGradient>
+
+    <clipPath id="visorClip">
+      <path d="M 178 194 L 334 194 C 355 194 368 207 368 228 L 368 300 C 368 335 345 358 310 358 L 202 358 C 167 358 144 335 144 300 L 144 228 C 144 207 157 194 178 194 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- 无边界环境光层 -->
+  <rect x="0" y="0" width="512" height="512" fill="url(#topSheen)"/>
+  <rect x="0" y="0" width="512" height="512" fill="url(#jadeAmbient)"/>
+
+  <!-- 缩放至 0.76 居中落于 Android 66dp 圆形安全区（耳尖距中心 141px < 156.4px 安全半径） -->
+  <g transform="translate(256, 258) scale(0.76) translate(-256, -254)">
+    <ellipse cx="256" cy="388" rx="136" ry="30" fill="url(#chinShadow)"/>
+
+    <path
+      d="M 118 298 L 118 148 C 118 124 138 115 157 129 L 198 161 Q 207 168 219 166 Q 256 160 293 166 Q 305 168 314 161 L 355 129 C 374 115 394 124 394 148 L 394 298 C 394 349 359 384 308 384 L 204 384 C 153 384 118 349 118 298 Z"
+      fill="url(#catShellGrad)"
+    />
+    <path
+      d="M 119.2 298 L 119.2 148 C 119.2 125.2 138.2 116.6 156.4 130.1 L 197.4 162.1 Q 206.8 169.3 219.2 167.2 Q 256 161.2 292.8 167.2 Q 305.2 169.3 314.6 162.1 L 355.6 130.1 C 373.8 116.6 392.8 125.2 392.8 148 L 392.8 298 C 392.8 348.2 358.2 382.8 308 382.8 L 204 382.8 C 153.8 382.8 119.2 348.2 119.2 298 Z"
+      stroke="url(#shellRim)"
+      stroke-width="2"
+    />
+
+    <g clip-path="url(#visorClip)">
+      <rect x="144" y="194" width="224" height="164" fill="url(#visorGrad)"/>
+      <rect x="144" y="194" width="224" height="164" fill="url(#visorSheen)"/>
+      <circle cx="296" cy="308" r="88" fill="url(#visorGlow)"/>
+    </g>
+    <path
+      d="M 178 195 L 334 195 C 354.5 195 367 207.5 367 228 L 367 300 C 367 334.5 344.5 357 310 357 L 202 357 C 167.5 357 145 334.5 145 300 L 145 228 C 145 207.5 157.5 195 178 195 Z"
+      stroke="#06080C"
+      stroke-opacity="0.72"
+      stroke-width="2"
+    />
+
+    <path
+      d="M 196 244 L 238 276 L 196 308"
+      stroke="url(#promptGrad)"
+      stroke-width="22"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <rect
+      x="262"
+      y="297"
+      width="68"
+      height="22"
+      rx="11"
+      fill="url(#jadeGrad)"
+    />
+  </g>
+</svg>

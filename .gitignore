@@ -1,7 +1,10 @@
 # Compiled binaries & build outputs
 bin/
 dist/
+!internal/ui/mobileapp/termweb/dist/
 build/
+.mygo/
+node_modules/
 *.exe
 *.dll
 *.so

@@ -1,39 +1,155 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
-  <!-- 扁平曜石底板 -->
-  <rect x="32" y="32" width="448" height="448" rx="104" fill="#16181D"/>
+  <defs>
+    <!-- 曜石钛灰连续超椭圆底板 -->
+    <linearGradient id="bgGrad" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2129"/>
+      <stop offset="48%" stop-color="#14161D"/>
+      <stop offset="100%" stop-color="#0B0D12"/>
+    </linearGradient>
 
-  <!-- 扁平原铝白猫头剪影（一体成型双耳 + 圆角终端轮廓） -->
+    <!-- 顶部克制高光 -->
+    <radialGradient id="topSheen" cx="256" cy="56" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 右下翡翠环境漫反射 -->
+    <radialGradient id="jadeAmbient" cx="306" cy="346" r="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.035"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 精铣外圈高光倒角 -->
+    <linearGradient id="rimGrad" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20"/>
+      <stop offset="28%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+
+    <!-- 原铝金属猫头外壳 -->
+    <linearGradient id="catShellGrad" x1="256" y1="116" x2="256" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#EDF1F7"/>
+      <stop offset="100%" stop-color="#CFD8E3"/>
+    </linearGradient>
+
+    <!-- 猫头外壳顶部镜面边缘 -->
+    <linearGradient id="shellRim" x1="256" y1="116" x2="256" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.9"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.25"/>
+    </linearGradient>
+
+    <!-- 下沉式曜石终端视窗 -->
+    <linearGradient id="visorGrad" x1="256" y1="192" x2="256" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A1E27"/>
+      <stop offset="42%" stop-color="#11141B"/>
+      <stop offset="100%" stop-color="#090B10"/>
+    </linearGradient>
+
+    <!-- 视窗玻璃斜向微反光 -->
+    <linearGradient id="visorSheen" x1="170" y1="192" x2="290" y2="290" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.01"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 视窗内部翡翠光标辉光 -->
+    <radialGradient id="visorGlow" cx="296" cy="308" r="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 翡翠终端光标 -->
+    <linearGradient id="jadeGrad" x1="262" y1="297" x2="330" y2="319" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="45%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+
+    <!-- 银白终端提示符 -->
+    <linearGradient id="promptGrad" x1="196" y1="244" x2="238" y2="308" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+
+    <!-- 猫头底部柔和椭圆阴影（纯矢量径向渐变，无硬边阶梯） -->
+    <radialGradient id="chinShadow" cx="256" cy="388" r="144" gradientTransform="translate(0 302.6) scale(1 0.22)" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#020305" stop-opacity="0.72"/>
+      <stop offset="58%" stop-color="#020305" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#020305" stop-opacity="0"/>
+    </radialGradient>
+
+    <clipPath id="plateClip">
+      <path d="M 156 32 L 356 32 C 442 32 480 70 480 156 L 480 356 C 480 442 442 480 356 480 L 156 480 C 70 480 32 442 32 356 L 32 156 C 32 70 70 32 156 32 Z"/>
+    </clipPath>
+
+    <!-- 与猫头下颌同心圆角的终端视窗 -->
+    <clipPath id="visorClip">
+      <path d="M 178 194 L 334 194 C 355 194 368 207 368 228 L 368 300 C 368 335 345 358 310 358 L 202 358 C 167 358 144 335 144 300 L 144 228 C 144 207 157 194 178 194 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- 连续曲率曜石底板 -->
+  <g clip-path="url(#plateClip)">
+    <rect x="32" y="32" width="448" height="448" fill="url(#bgGrad)"/>
+    <rect x="32" y="32" width="448" height="448" fill="url(#topSheen)"/>
+    <rect x="32" y="32" width="448" height="448" fill="url(#jadeAmbient)"/>
+  </g>
+
+  <!-- 外圈精铣倒角高光 -->
   <path
-    d="M 118 138
-       C 118 120 136 111 150 122
-       L 204 164
-       L 308 164
-       L 362 122
-       C 376 111 394 120 394 138
-       L 394 300
-       C 394 348 356 382 308 382
-       L 204 382
-       C 156 382 118 348 118 300
-       Z"
-    fill="#ECEFF4"
+    d="M 156 33.5 L 356 33.5 C 440.5 33.5 478.5 71.5 478.5 156 L 478.5 356 C 478.5 440.5 440.5 478.5 356 478.5 L 156 478.5 C 71.5 478.5 33.5 440.5 33.5 356 L 33.5 156 C 33.5 71.5 71.5 33.5 156 33.5 Z"
+    stroke="url(#rimGrad)"
+    stroke-width="2.5"
   />
 
-  <!-- 终端提示符 ">" -->
+  <!-- 猫头底部柔和接触阴影 -->
+  <ellipse cx="256" cy="388" rx="136" ry="30" fill="url(#chinShadow)"/>
+
+  <!-- 精铣原铝猫头外壳 -->
   <path
-    d="M 178 233 L 228 273 L 178 313"
-    stroke="#16181D"
-    stroke-width="28"
+    d="M 118 298 L 118 148 C 118 124 138 115 157 129 L 198 161 Q 207 168 219 166 Q 256 160 293 166 Q 305 168 314 161 L 355 129 C 374 115 394 124 394 148 L 394 298 C 394 349 359 384 308 384 L 204 384 C 153 384 118 349 118 298 Z"
+    fill="url(#catShellGrad)"
+  />
+  <path
+    d="M 119.2 298 L 119.2 148 C 119.2 125.2 138.2 116.6 156.4 130.1 L 197.4 162.1 Q 206.8 169.3 219.2 167.2 Q 256 161.2 292.8 167.2 Q 305.2 169.3 314.6 162.1 L 355.6 130.1 C 373.8 116.6 392.8 125.2 392.8 148 L 392.8 298 C 392.8 348.2 358.2 382.8 308 382.8 L 204 382.8 C 153.8 382.8 119.2 348.2 119.2 298 Z"
+    stroke="url(#shellRim)"
+    stroke-width="2"
+  />
+
+  <!-- 下沉式曜石终端视窗 -->
+  <g clip-path="url(#visorClip)">
+    <rect x="144" y="194" width="224" height="164" fill="url(#visorGrad)"/>
+    <rect x="144" y="194" width="224" height="164" fill="url(#visorSheen)"/>
+    <circle cx="296" cy="308" r="88" fill="url(#visorGlow)"/>
+  </g>
+  <path
+    d="M 178 195 L 334 195 C 354.5 195 367 207.5 367 228 L 367 300 C 367 334.5 344.5 357 310 357 L 202 357 C 167.5 357 145 334.5 145 300 L 145 228 C 145 207.5 157.5 195 178 195 Z"
+    stroke="#06080C"
+    stroke-opacity="0.72"
+    stroke-width="2"
+  />
+
+  <!-- 光学居中终端提示符 ">" -->
+  <path
+    d="M 196 244 L 238 276 L 196 308"
+    stroke="url(#promptGrad)"
+    stroke-width="22"
     stroke-linecap="round"
     stroke-linejoin="round"
   />
 
-  <!-- 终端光标 "_"（与 ">" 底边齐平） -->
+  <!-- 翡翠终端光标 "_"（与 ">" 底边严格齐平于 y=319） -->
   <rect
-    x="264"
-    y="299"
-    width="82"
-    height="28"
-    rx="14"
-    fill="#10B981"
+    x="262"
+    y="297"
+    width="68"
+    height="22"
+    rx="11"
+    fill="url(#jadeGrad)"
   />
 </svg>

@@ -6,14 +6,15 @@
   <br>
 </h1>
 
-<h4 align="center">纯 Go 原生 GPU 渲染的桌面 SSH、SFTP 与主机监控工作台。</h4>
+<h4 align="center">纯 Go 原生 GPU 渲染的跨平台 SSH、SFTP 与主机监控工作台。</h4>
 
 <p align="center">
-  <a href="https://github.com/znc15/MewoSSH/releases"><img src="https://img.shields.io/badge/release-v2.0.14-10b981?style=flat-square" alt="Release v2.0.14"></a>
-  <a href="https://ssh.mewoo.us/#download"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-27272a?style=flat-square" alt="Windows macOS Linux"></a>
+  <a href="https://github.com/znc15/MewoSSH/releases"><img src="https://img.shields.io/badge/release-v2.0.15-10b981?style=flat-square" alt="Release v2.0.15"></a>
+  <a href="https://ssh.mewoo.us/#download"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-27272a?style=flat-square" alt="Windows macOS Linux Android"></a>
   <img src="https://img.shields.io/badge/Go-1.27%2B-00add8?style=flat-square" alt="Go 1.27+">
   <img src="https://img.shields.io/badge/runtime-Zero%20Electron-059669?style=flat-square" alt="Zero Electron">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-2563eb?style=flat-square" alt="License GPL-3.0"></a>
+  <a href="https://awesomemygo.dev/apps/mewossh"><img src="https://awesomemygo.dev/badge.svg" alt="Listed on Awesome MyGo"></a>
 </p>
 
 <p align="center">
@@ -49,6 +50,7 @@ curl -fsSL https://ssh.mewoo.us/downloads/install-macos.sh | sh
 ```
 
 - **Linux x86-64（GTK 3）**：提供 DEB、RPM 安装包，以及搭配 `install.sh` 的用户级 `.tar.gz` 压缩包。
+- **Android 8.0+（arm64）**：下载 `mewossh-<version>.apk` 直接安装。
 
 ## 构建
 
@@ -64,6 +66,12 @@ macOS / Linux：
 
 ```sh
 CGO_ENABLED=0 go run -tags=mygo_nowebview ./cmd/mewossh --local-shell
+```
+
+Android（arm64 APK / AAB）：
+
+```powershell
+.\scripts\build-android.ps1 -Arch arm64 -Out "bin\android-dist"
 ```
 
 ## 技术栈

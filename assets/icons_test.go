@@ -8,9 +8,11 @@ import (
 	"image/png"
 	"os"
 	"testing"
+
+	"github.com/egoist/mygo/ui"
 )
 
-func TestRuntimeIconsKeepTheAttachedLogo(t *testing.T) {
+func TestRuntimeIconsKeepCanonicalArtwork(t *testing.T) {
 	if unsupported := AppLogo().Unsupported(); len(unsupported) != 0 {
 		t.Fatalf("logo uses unsupported SVG features: %v", unsupported)
 	}
@@ -27,26 +29,34 @@ func TestRuntimeIconsKeepTheAttachedLogo(t *testing.T) {
 			if want := image.Rect(0, 0, tc.size, tc.size); img.Bounds() != want {
 				t.Fatalf("logo bounds = %v, want %v", img.Bounds(), want)
 			}
-			for _, point := range []struct {
-				x, y int // Coordinates in the original 512×512 SVG.
-				want color.NRGBA
-			}{
-				{0, 0, color.NRGBA{}},
-				{256, 64, color.NRGBA{0x16, 0x18, 0x1D, 0xFF}},
-				{288, 224, color.NRGBA{0xEC, 0xEF, 0xF4, 0xFF}},
-				{304, 312, color.NRGBA{0x10, 0xB9, 0x81, 0xFF}},
-			} {
-				got := color.NRGBAModel.Convert(img.At(point.x*tc.size/512, point.y*tc.size/512))
-				if got != point.want {
-					t.Errorf("logo pixel at (%d, %d) = %v, want %v", point.x, point.y, got, point.want)
-				}
+			sample := func(x, y int) color.NRGBA {
+				return color.NRGBAModel.Convert(img.At(x*tc.size/512, y*tc.size/512)).(color.NRGBA)
+			}
+			if got := sample(0, 0); got.A != 0 {
+				t.Errorf("outer corner (0, 0) alpha = %d, want transparent", got.A)
+			}
+			if got := sample(256, 64); got.A != 0xFF || got.R > 0x38 || got.G > 0x3C || got.B > 0x48 {
+				t.Errorf("obsidian plate (256, 64) = %v, want opaque dark obsidian", got)
+			}
+			if got := sample(256, 178); got.A != 0xFF || got.R < 0xD0 || got.G < 0xD6 || got.B < 0xE0 {
+				t.Errorf("aluminum cat shell (256, 178) = %v, want bright aluminum", got)
+			}
+			if got := sample(256, 240); got.A != 0xFF || got.R > 0x2C || got.G > 0x32 || got.B > 0x3E {
+				t.Errorf("terminal visor (256, 240) = %v, want dark recessed visor", got)
+			}
+			if got := sample(296, 308); got.A != 0xFF || got.G < 0x90 || int(got.G)-int(got.R) < 0x40 {
+				t.Errorf("jade cursor (296, 308) = %v, want opaque jade green", got)
 			}
 		})
 	}
 }
 
-func TestBundleLogoMatchesTheCanonicalSVG(t *testing.T) {
-	f, err := os.Open("mewossh_icon.png")
+func assertPNGMatchesSVG(t *testing.T, pngPath string, svg *ui.SVG) {
+	t.Helper()
+	if unsupported := svg.Unsupported(); len(unsupported) != 0 {
+		t.Fatalf("%s source SVG uses unsupported features: %v", pngPath, unsupported)
+	}
+	f, err := os.Open(pngPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,15 +65,35 @@ func TestBundleLogoMatchesTheCanonicalSVG(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected, err := png.Decode(bytes.NewReader(renderIconPNG(1024)))
+	var wantBuf bytes.Buffer
+	if err := png.Encode(&wantBuf, svg.Image(1024, 1024, nil)); err != nil {
+		t.Fatal(err)
+	}
+	expected, err := png.Decode(bytes.NewReader(wantBuf.Bytes()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := image.NewRGBA(expected.Bounds())
 	draw.Draw(want, want.Bounds(), expected, want.Bounds().Min, draw.Src)
 	got := image.NewRGBA(configured.Bounds())
-	draw.Draw(got, got.Bounds(), configured, got.Bounds().Min, draw.Src)
+	draw.Draw(got, got.Bounds(), configured, configured.Bounds().Min, draw.Src)
 	if got.Bounds() != want.Bounds() || !bytes.Equal(got.Pix, want.Pix) {
-		t.Fatal("bundle logo is stale; run go generate ./assets")
+		t.Fatalf("%s is stale; run go generate ./assets", pngPath)
+	}
+}
+
+func TestBundleLogoMatchesTheCanonicalSVG(t *testing.T) {
+	assertPNGMatchesSVG(t, "mewossh_icon.png", AppLogo())
+
+	androidSVGBytes, err := os.ReadFile("android_icon_foreground.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	androidSVG := ui.MustParseSVG(androidSVGBytes)
+	assertPNGMatchesSVG(t, "android_icon_foreground.png", androidSVG)
+
+	fg := androidSVG.Image(256, 256, nil)
+	if corner := color.NRGBAModel.Convert(fg.At(0, 0)).(color.NRGBA); corner.A != 0 {
+		t.Errorf("android adaptive foreground corner alpha = %d, want 0 (no outer plate)", corner.A)
 	}
 }
