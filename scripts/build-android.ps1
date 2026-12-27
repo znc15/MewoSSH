@@ -109,4 +109,85 @@ $cliArgs += "."
 & $mygoExe @cliArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# Sign Android update manifest(s) when updater private key is available.
+$mygoCfg = Get-Content -Raw -Encoding UTF8 (Join-Path $repoRoot "mygo.json") | ConvertFrom-Json
+$appVersion = [string]$mygoCfg.version
+$feedBaseURL = ""
+$updatePubKey = ""
+if ($mygoCfg.updates) {
+    if ($mygoCfg.updates.url) { $feedBaseURL = [string]$mygoCfg.updates.url }
+    if ($mygoCfg.updates.publicKey) { $updatePubKey = [string]$mygoCfg.updates.publicKey }
+}
+if (-not $feedBaseURL) {
+    $feedBaseURL = "https://ssh.mewoo.us/downloads"
+}
+
+$androidOutDir = Join-Path $Out "android"
+if (Test-Path $androidOutDir) {
+    $apkPath = Join-Path $androidOutDir "mewossh-$appVersion.apk"
+    if (-not (Test-Path $apkPath)) {
+        $firstApk = Get-ChildItem -File -Path $androidOutDir -Filter "*.apk" | Select-Object -First 1
+        if ($firstApk) { $apkPath = $firstApk.FullName }
+    }
+    if ($apkPath -and (Test-Path $apkPath) -and ($Arch -eq "arm" -or $Arch -eq "amd64")) {
+        $archApkPath = Join-Path $androidOutDir "mewossh-$appVersion-android-$Arch.apk"
+        if ($apkPath -ne $archApkPath) {
+            Copy-Item -Path $apkPath -Destination $archApkPath -Force
+            $apkPath = $archApkPath
+        }
+    }
+
+    $keyFile = ""
+    if ($env:APPDATA) {
+        $keyFile = Join-Path $env:APPDATA "mygo\update-keys\mygo-update.key"
+    }
+    $hadEnvKey = -not [string]::IsNullOrWhiteSpace($env:MYGO_UPDATER_PRIVATE_KEY)
+    $loadedTempKey = $false
+    try {
+        if (-not $hadEnvKey -and $keyFile -and (Test-Path $keyFile)) {
+            $keyRaw = (Get-Content -Raw -Encoding UTF8 $keyFile).Trim()
+            if ($keyRaw) {
+                $env:MYGO_UPDATER_PRIVATE_KEY = $keyRaw
+                $loadedTempKey = $true
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:MYGO_UPDATER_PRIVATE_KEY) -and $apkPath -and (Test-Path $apkPath)) {
+            $manifestArches = @($Arch)
+            if ($Arch -eq "all") {
+                $manifestArches = @("arm64", "arm", "amd64")
+            }
+            $prevCGO = $env:CGO_ENABLED
+            $env:CGO_ENABLED = "0"
+            try {
+                foreach ($mArch in $manifestArches) {
+                    $manifestOut = Join-Path $androidOutDir "update-android-$mArch.json"
+                    $genArgs = @(
+                        "run", "scripts/gen_android_manifest.go",
+                        "-apk", $apkPath,
+                        "-version", $appVersion,
+                        "-arch", $mArch,
+                        "-base-url", $feedBaseURL,
+                        "-out", $manifestOut
+                    )
+                    if ($updatePubKey) {
+                        $genArgs += @("-public-key", $updatePubKey)
+                    }
+                    & go @genArgs
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                }
+            } finally {
+                if ($null -eq $prevCGO) {
+                    Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
+                } else {
+                    $env:CGO_ENABLED = $prevCGO
+                }
+            }
+        }
+    } finally {
+        if ($loadedTempKey) {
+            Remove-Item Env:MYGO_UPDATER_PRIVATE_KEY -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Get-ChildItem -Recurse -File $Out | Select-Object FullName, Length

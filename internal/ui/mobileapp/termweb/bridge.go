@@ -48,11 +48,19 @@ type TermTheme struct {
 	BrightWhite         string `json:"brightWhite,omitempty"`
 }
 
-// TermConfigEvent updates xterm.js font size and theme palette.
+// TermConfigEvent updates xterm.js typography, layout, cursor, scrollback, and theme palette.
 type TermConfigEvent struct {
-	SID      string    `json:"sid"`
-	FontSize int       `json:"fontSize,omitempty"`
-	Theme    TermTheme `json:"theme,omitempty"`
+	SID           string    `json:"sid"`
+	FontFamily    string    `json:"fontFamily,omitempty"`
+	FontSize      int       `json:"fontSize,omitempty"`
+	LineHeight    float64   `json:"lineHeight,omitempty"`
+	LetterSpacing *float64  `json:"letterSpacing,omitempty"`
+	PaddingX      *int      `json:"paddingX,omitempty"`
+	PaddingY      *int      `json:"paddingY,omitempty"`
+	CursorStyle   string    `json:"cursorStyle,omitempty"`
+	CursorBlink   *bool     `json:"cursorBlink,omitempty"`
+	Scrollback    int       `json:"scrollback,omitempty"`
+	Theme         TermTheme `json:"theme,omitempty"`
 }
 
 // TermCommandEvent instructs the xterm.js page to perform a UI/terminal action.
@@ -81,6 +89,7 @@ type SessionHooks struct {
 	OnClearModifiers func()
 	OnFontSize       func(size int)
 	OnCopy           func(text string)
+	OnSearchResults  func(index, count int)
 	InitialConfig    func() TermConfigEvent
 }
 
@@ -242,17 +251,24 @@ func (s *SessionBridge) deliverOutputLocked(page *mygo.Page, data []byte) {
 	evTermOut.EmitPage(page, ev)
 }
 
+// SetConfigEmitter overrides the WebView config event emitter (used by tests).
+func (s *SessionBridge) SetConfigEmitter(fn func(page *mygo.Page, ev TermConfigEvent)) {
+	s.mu.Lock()
+	s.emitCfg = fn
+	s.mu.Unlock()
+}
+
 // SendConfig pushes updated font size and theme colors to the WebView.
 func (s *SessionBridge) SendConfig(cfg TermConfigEvent) {
 	cfg.SID = s.sid
 	s.mu.Lock()
-	page, ready := s.page, s.ready && !s.closed
+	page, ready, emitCfg := s.page, s.ready && !s.closed, s.emitCfg
 	s.mu.Unlock()
 	if !ready || page == nil {
 		return
 	}
-	if s.emitCfg != nil {
-		s.emitCfg(page, cfg)
+	if emitCfg != nil {
+		emitCfg(page, cfg)
 		return
 	}
 	evTermConfig.EmitPage(page, cfg)
@@ -541,4 +557,19 @@ func (m *MobileTerm) CopyResult(ctx context.Context, sid string, text string) {
 		return
 	}
 	sb.hooks.OnCopy(text)
+}
+
+// SearchResults delivers active match index (0-based or -1) and total match count from SearchAddon.
+func (m *MobileTerm) SearchResults(ctx context.Context, sid string, index, count int) {
+	sb := m.sessionFor(ctx, sid)
+	if sb == nil || sb.hooks.OnSearchResults == nil {
+		return
+	}
+	if count < 0 {
+		count = 0
+	}
+	if index < -1 {
+		index = -1
+	}
+	sb.hooks.OnSearchResults(index, count)
 }

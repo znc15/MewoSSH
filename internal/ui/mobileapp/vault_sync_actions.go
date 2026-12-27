@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/mail"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +26,8 @@ import (
 
 	"mewossh/internal/backup"
 	"mewossh/internal/core"
+	"mewossh/internal/mobileupdate"
+	mewosftp "mewossh/internal/sftp"
 	mewossh "mewossh/internal/ssh"
 	"mewossh/internal/storage"
 	mewosync "mewossh/internal/sync"
@@ -37,12 +41,14 @@ import (
 // --- Hosts, Folders & Proxies ---
 
 func (c *Controller) OpenNewHostForm() {
+	c.cancelHostFormTest()
 	c.HostForm = HostFormState{
 		Open:         true,
+		FolderID:     c.SelectedFolderID,
 		Port:         "22",
 		Username:     "root",
 		AuthTypeIdx:  0,
-		KeepAliveSec: "15",
+		KeepAliveSec: strconv.Itoa(c.Prefs.DefaultKeepAliveSec),
 		MonitorOn:    true,
 	}
 	if len(c.SSHKeys) > 0 {
@@ -53,6 +59,7 @@ func (c *Controller) OpenNewHostForm() {
 }
 
 func (c *Controller) OpenEditHostForm(conn core.Connection) {
+	c.cancelHostFormTest()
 	authIdx := 0
 	switch conn.AuthType {
 	case core.AuthPassword:
@@ -65,12 +72,13 @@ func (c *Controller) OpenEditHostForm(conn core.Connection) {
 		port = 22
 	}
 	ka := conn.KeepAliveSec
-	if ka <= 0 {
-		ka = 15
+	if ka < 0 {
+		ka = c.Prefs.DefaultKeepAliveSec
 	}
 	c.HostForm = HostFormState{
 		Open:          true,
 		EditingID:     conn.ID,
+		FolderID:      conn.FolderID,
 		Name:          conn.Name,
 		GroupName:     conn.GroupName,
 		Host:          conn.Host,
@@ -90,21 +98,34 @@ func (c *Controller) OpenEditHostForm(conn core.Connection) {
 	}
 }
 
-func (c *Controller) SaveHostForm() error {
+func (c *Controller) cancelHostFormTest() {
+	c.hostTestEpoch++
+	if c.hostTestCancel != nil {
+		c.hostTestCancel()
+		c.hostTestCancel = nil
+	}
+	c.HostForm.Testing = false
+}
+
+func (c *Controller) buildHostDraftFromForm() (core.Connection, string, string, error) {
 	f := &c.HostForm
 	host := strings.TrimSpace(f.Host)
 	if host == "" || strings.ContainsAny(host, " \t\r\n") {
-		f.ErrorMsg = "请输入有效的主机地址"
-		return errors.New(f.ErrorMsg)
+		return core.Connection{}, "", "", errors.New("请输入有效的主机地址")
 	}
 	port, err := strconv.Atoi(strings.TrimSpace(f.Port))
 	if err != nil || port < 1 || port > 65535 {
-		f.ErrorMsg = "端口必须在 1 到 65535 之间"
-		return errors.New(f.ErrorMsg)
+		return core.Connection{}, "", "", errors.New("端口必须在 1 到 65535 之间")
 	}
-	ka, _ := strconv.Atoi(strings.TrimSpace(f.KeepAliveSec))
-	if ka < 0 {
-		ka = 15
+	kaStr := strings.TrimSpace(f.KeepAliveSec)
+	ka := c.Prefs.DefaultKeepAliveSec
+	if kaStr != "" {
+		parsed, kaErr := strconv.Atoi(kaStr)
+		if kaErr != nil || parsed < 0 {
+			ka = c.Prefs.DefaultKeepAliveSec
+		} else {
+			ka = parsed
+		}
 	}
 	name := strings.TrimSpace(f.Name)
 	if name == "" {
@@ -133,8 +154,16 @@ func (c *Controller) SaveHostForm() error {
 		authType = core.AuthAgent
 	}
 
+	totpSeed := strings.TrimSpace(f.TOTPSeedInput)
+	if totpSeed != "" {
+		if _, err := mewossh.GenerateTOTP(totpSeed, time.Now()); err != nil {
+			return core.Connection{}, "", "", errors.New("TOTP 密钥格式无效")
+		}
+	}
+
 	conn := existing
 	conn.ID = f.EditingID
+	conn.FolderID = strings.TrimSpace(f.FolderID)
 	conn.Name = name
 	conn.GroupName = strings.TrimSpace(f.GroupName)
 	if conn.GroupName == "" {
@@ -155,46 +184,158 @@ func (c *Controller) SaveHostForm() error {
 	conn.Tags = splitCSV(f.TagsText)
 	conn.JumpChain = splitCSV(f.JumpChainText)
 
-	if strings.TrimSpace(f.PasswordInput) != "" {
-		if c.Vault.IsLocked() {
-			f.ErrorMsg = "保险箱已锁定，无法保存密码"
-			return errors.New(f.ErrorMsg)
+	return conn, f.PasswordInput, totpSeed, nil
+}
+
+// TestHostFormConnectionAsync dials the draft host configuration (including jump chain
+// and unsaved draft credentials) with a 15s timeout, measures HandshakeRTT, and closes
+// immediately without persisting temporary credentials.
+func (c *Controller) TestHostFormConnectionAsync() {
+	if c.HostForm.Testing || c.HostForm.Saving {
+		return
+	}
+	if c.Vault.IsLocked() {
+		c.HostForm.TestOK = false
+		c.HostForm.TestMsg = c.tr("请先解锁凭据保险箱")
+		return
+	}
+	conn, draftPass, draftTOTP, err := c.buildHostDraftFromForm()
+	if err != nil {
+		c.HostForm.TestOK = false
+		c.HostForm.TestMsg = err.Error()
+		return
+	}
+
+	c.cancelHostFormTest()
+	epoch := c.hostTestEpoch
+	testCtx, testCancel := context.WithTimeout(c.ctx, 15*time.Second)
+	c.hostTestCancel = testCancel
+	c.HostForm.Testing = true
+	c.HostForm.TestOK = false
+	c.HostForm.TestMsg = ""
+	c.HostForm.ErrorMsg = ""
+
+	assetsSnap := c.snapshotDialAssets()
+	go func() {
+		chain, resolveErr := c.resolveHopChainWithDraft(testCtx, assetsSnap, conn, draftPass, draftTOTP, map[string]bool{})
+		var (
+			ok      bool
+			rttMs   int64
+			errText string
+		)
+		if resolveErr != nil {
+			errText = vault.SanitizeLogText(resolveErr.Error())
+		} else {
+			defer clearHopSecrets(chain)
+			verifier := mewossh.NewHostKeyVerifier(c.Store, func(vCtx context.Context, prompt mewossh.HostKeyPrompt) (mewossh.HostKeyDecision, error) {
+				return c.askHostKeyDecision(vCtx, prompt)
+			})
+			dialRes, dialErr := mewossh.DialChain(testCtx, chain, verifier, func(host, q string, echo bool) (string, error) {
+				// Pass empty connID so test-mode interactive credentials are never written to Vault.
+				return c.askInteractiveAuth(testCtx, host, q, echo, "")
+			})
+			if dialErr != nil {
+				errText = vault.SanitizeLogText(dialErr.Error())
+			} else if dialRes != nil {
+				ok = true
+				rttMs = max(1, dialRes.HandshakeRTT.Milliseconds())
+				_ = dialRes.CloseAll()
+			}
 		}
-		raw := []byte(f.PasswordInput)
+		testCancel()
+
+		c.PostUI(func() {
+			if c.hostTestEpoch != epoch {
+				return
+			}
+			c.hostTestCancel = nil
+			c.HostForm.Testing = false
+			c.HostForm.TestOK = ok
+			if ok {
+				c.HostForm.TestMsg = c.trf("连接成功 %d ms", rttMs)
+			} else {
+				c.HostForm.TestMsg = c.MaskText(errText, conn.Username)
+			}
+			c.Invalidate()
+		})
+	}()
+}
+
+func (c *Controller) saveHostFormInternal() (core.Connection, error) {
+	f := &c.HostForm
+	if f.Saving {
+		return core.Connection{}, errors.New(c.tr("正在保存主机"))
+	}
+	f.Saving = true
+	defer func() { f.Saving = false }()
+
+	conn, draftPass, draftTOTP, err := c.buildHostDraftFromForm()
+	if err != nil {
+		f.ErrorMsg = err.Error()
+		return core.Connection{}, err
+	}
+
+	if strings.TrimSpace(draftPass) != "" {
+		if c.Vault.IsLocked() {
+			f.ErrorMsg = c.tr("保险箱已锁定，无法保存密码")
+			return core.Connection{}, errors.New(f.ErrorMsg)
+		}
+		raw := []byte(draftPass)
 		sid, err := c.Store.PutSecret(c.ctx, c.Vault, conn.CredentialSecretID, core.SecretPassword, raw)
 		clear(raw)
 		if err != nil {
 			f.ErrorMsg = vault.SanitizeLogText(err.Error())
-			return err
+			return core.Connection{}, err
 		}
 		conn.CredentialSecretID = sid
 	}
-	if strings.TrimSpace(f.TOTPSeedInput) != "" {
+	if draftTOTP != "" {
 		if c.Vault.IsLocked() {
-			f.ErrorMsg = "保险箱已锁定，无法保存 TOTP 密钥"
-			return errors.New(f.ErrorMsg)
+			f.ErrorMsg = c.tr("保险箱已锁定，无法保存 TOTP 密钥")
+			return core.Connection{}, errors.New(f.ErrorMsg)
 		}
-		raw := []byte(strings.TrimSpace(f.TOTPSeedInput))
+		raw := []byte(draftTOTP)
 		sid, err := c.Store.PutSecret(c.ctx, c.Vault, conn.TOTPSecretID, core.SecretTOTPSeed, raw)
 		clear(raw)
 		if err != nil {
 			f.ErrorMsg = vault.SanitizeLogText(err.Error())
-			return err
+			return core.Connection{}, err
 		}
 		conn.TOTPSecretID = sid
 	}
 
-	if _, err := c.Store.SaveConnection(c.ctx, conn); err != nil {
-		f.ErrorMsg = vault.SanitizeLogText(err.Error())
-		return err
+	if conn.ID == "" {
+		conn.ID = storage.NewID("conn")
 	}
+	saved, err := c.Store.SaveConnection(c.ctx, conn)
+	if err != nil {
+		f.ErrorMsg = vault.SanitizeLogText(err.Error())
+		return core.Connection{}, err
+	}
+	c.cancelHostFormTest()
 	f.Open = false
 	f.PasswordInput = ""
 	f.TOTPSeedInput = ""
 	f.ErrorMsg = ""
+	f.TestMsg = ""
+	f.TestOK = false
 	c.ReloadAllFromDB(c.ctx)
-	c.Notify("已保存主机 "+name, false)
-	return nil
+	c.Notify(c.tr("已保存主机 ")+saved.Name, false)
+	return saved, nil
+}
+
+func (c *Controller) SaveHostForm() error {
+	_, err := c.saveHostFormInternal()
+	return err
+}
+
+// SaveHostFormAndConnect persists the host draft, closes the form, and connects immediately.
+func (c *Controller) SaveHostFormAndConnect() (*Session, error) {
+	saved, err := c.saveHostFormInternal()
+	if err != nil {
+		return nil, err
+	}
+	return c.ConnectHost(saved), nil
 }
 
 func (c *Controller) ToggleHostFavorite(conn core.Connection) {
@@ -231,12 +372,29 @@ func (c *Controller) DeleteConnection(id string) {
 	c.Notify("已删除主机", false)
 }
 
+func (c *Controller) OpenEditProxyForm(prx core.ProxyConfig) {
+	protoIdx := 0
+	if strings.EqualFold(prx.Protocol, "http") {
+		protoIdx = 1
+	}
+	c.ProxyForm = ProxyFormState{
+		Open:      true,
+		EditingID: prx.ID,
+		Name:      prx.Name,
+		ProtoIdx:  protoIdx,
+		Host:      prx.Host,
+		Port:      strconv.Itoa(prx.Port),
+		Username:  prx.Username,
+		Password:  "",
+	}
+}
+
 func (c *Controller) SaveProxyForm() error {
 	f := &c.ProxyForm
 	host := strings.TrimSpace(f.Host)
 	port, err := strconv.Atoi(strings.TrimSpace(f.Port))
 	if host == "" || err != nil || port < 1 || port > 65535 {
-		f.ErrorMsg = "请填写有效的代理地址与端口"
+		f.ErrorMsg = c.tr("请填写有效的代理地址与端口")
 		return errors.New(f.ErrorMsg)
 	}
 	name := strings.TrimSpace(f.Name)
@@ -279,24 +437,24 @@ func (c *Controller) SaveProxyForm() error {
 	f.Password = ""
 	f.ErrorMsg = ""
 	c.ReloadAllFromDB(c.ctx)
-	c.Notify("已保存代理 "+name, false)
+	c.Notify(c.tr("已保存代理 ")+name, false)
 	return nil
 }
 
 func (c *Controller) DeleteProxy(id string) {
 	if err := c.Store.DeleteProxy(c.ctx, id); err != nil {
-		c.Notify("删除代理失败："+err.Error(), true)
+		c.Notify(c.tr("删除代理失败：")+err.Error(), true)
 		return
 	}
 	c.ReloadAllFromDB(c.ctx)
-	c.Notify("已删除代理", false)
+	c.Notify(c.tr("已删除代理"), false)
 }
 
 // --- SSH Keys ---
 
 func (c *Controller) SubmitKeyFormAsync() {
 	if c.Vault.IsLocked() {
-		c.KeyForm.ErrorMsg = "请先解锁保险箱"
+		c.KeyForm.ErrorMsg = c.tr("请先解锁保险箱")
 		return
 	}
 	if c.KeyForm.Busy {
@@ -333,6 +491,7 @@ func (c *Controller) SubmitKeyFormAsync() {
 				return
 			}
 			rec = core.SSHKeyRecord{
+				GroupID:           f.GroupID,
 				Name:              name,
 				Algorithm:         gen.Algorithm,
 				Bits:              gen.Bits,
@@ -364,6 +523,7 @@ func (c *Controller) SubmitKeyFormAsync() {
 				return
 			}
 			rec = core.SSHKeyRecord{
+				GroupID:           f.GroupID,
 				Name:              name,
 				Algorithm:         signer.PublicKey().Type(),
 				Bits:              bits,
@@ -390,13 +550,179 @@ func (c *Controller) SubmitKeyFormAsync() {
 	}()
 }
 
+const maxMobilePrivateKeyBytes = 256 << 10
+
+// LoadPrivateKeyFileForForm validates size (<= 256 KiB) and format of a local private key file
+// and loads it into KeyForm without logging any key material.
+func (c *Controller) LoadPrivateKeyFileForForm(filePath string) error {
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		return errors.New(c.tr("私钥文件为空或无效"))
+	}
+	info, err := os.Stat(filePath)
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New(c.tr("私钥文件为空或无效"))
+	}
+	if info.Size() == 0 {
+		return errors.New(c.tr("私钥文件为空或无效"))
+	}
+	if info.Size() > maxMobilePrivateKeyBytes {
+		return errors.New(c.tr("私钥文件超过 256 KiB 上限"))
+	}
+	fh, err := os.Open(filePath)
+	if err != nil {
+		return errors.New(c.tr("私钥文件为空或无效"))
+	}
+	defer fh.Close()
+	raw, err := io.ReadAll(io.LimitReader(fh, maxMobilePrivateKeyBytes+1))
+	if err != nil || len(raw) == 0 {
+		clear(raw)
+		return errors.New(c.tr("私钥文件为空或无效"))
+	}
+	if len(raw) > maxMobilePrivateKeyBytes {
+		clear(raw)
+		return errors.New(c.tr("私钥文件超过 256 KiB 上限"))
+	}
+	if !utf8.Valid(raw) {
+		clear(raw)
+		return errors.New(c.tr("私钥文件为空或无效"))
+	}
+	text := strings.TrimSpace(string(raw))
+	clear(raw)
+	if !strings.Contains(text, "PRIVATE KEY") && !strings.HasPrefix(text, "PuTTY-User-Key-File-") {
+		return errors.New(c.tr("私钥文件为空或无效"))
+	}
+	c.KeyForm.Mode = 1
+	c.KeyForm.RawPrivate = text
+	c.KeyForm.ImportFilePath = filepath.Base(filePath)
+	c.KeyForm.ErrorMsg = ""
+	if strings.TrimSpace(c.KeyForm.Name) == "" {
+		base := filepath.Base(filePath)
+		c.KeyForm.Name = strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	return nil
+}
+
+// PickKeyPrivateFileAsync opens the system file picker for .pem / .ppk / OpenSSH private keys.
+func (c *Controller) PickKeyPrivateFileAsync() {
+	if c.KeyForm.Busy {
+		return
+	}
+	if c.Win == nil {
+		c.KeyForm.ErrorMsg = c.tr("当前环境无法打开文件选择器，请直接粘贴私钥文本")
+		return
+	}
+	opts := mygo.OpenDialogOptions{
+		Parent: c.Win,
+		Title:  c.tr("选择私钥文件"),
+		Filters: []mygo.FileFilter{
+			{Name: c.tr("SSH 私钥文件"), Extensions: []string{"pem", "ppk", "key", "pub"}},
+			{Name: c.tr("所有文件"), Extensions: []string{"*"}},
+		},
+	}
+	go func() {
+		paths, err := mygo.Dialog.Open(opts)
+		if err != nil {
+			c.PostUI(func() { c.KeyForm.ErrorMsg = vault.SanitizeLogText(err.Error()) })
+			return
+		}
+		if len(paths) == 0 {
+			return
+		}
+		picked := paths[0]
+		c.PostUI(func() {
+			if loadErr := c.LoadPrivateKeyFileForForm(picked); loadErr != nil {
+				c.KeyForm.ErrorMsg = loadErr.Error()
+			}
+		})
+	}()
+}
+
+// MobilePublicKeyDeployCommand builds a safe, idempotent POSIX single-line command
+// to append publicKey to ~/.ssh/authorized_keys, matching desktop views.go.
+func MobilePublicKeyDeployCommand(publicKey string) string {
+	return fmt.Sprintf(`(umask 077; key=%s; mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && { grep -Fqx -- "$key" ~/.ssh/authorized_keys || printf '%%s\n' "$key" >> ~/.ssh/authorized_keys; })`,
+		mewosftp.ShellQuotePOSIX(strings.TrimSpace(publicKey)))
+}
+
 func (c *Controller) CopyKeyPublicKey(k core.SSHKeyRecord) {
-	if strings.TrimSpace(k.PublicKey) == "" {
+	pub := strings.TrimSpace(k.PublicKey)
+	if pub == "" {
 		c.Notify("该密钥没有公钥文本", true)
 		return
 	}
-	mygo.Clipboard.WriteText(strings.TrimSpace(k.PublicKey))
+	if c.writeClipboard != nil {
+		c.writeClipboard(pub)
+	} else {
+		mygo.Clipboard.WriteText(pub)
+	}
 	c.Notify("已复制公钥到剪贴板", false)
+}
+
+func (c *Controller) CopyKeyDeployCommand(k core.SSHKeyRecord) {
+	pub := strings.TrimSpace(k.PublicKey)
+	if pub == "" {
+		c.Notify("该密钥没有公钥文本", true)
+		return
+	}
+	cmd := MobilePublicKeyDeployCommand(pub)
+	if c.writeClipboard != nil {
+		c.writeClipboard(cmd)
+	} else {
+		mygo.Clipboard.WriteText(cmd)
+	}
+	c.Notify(c.tr("已复制部署命令"), false)
+}
+
+// --- SSH Key Groups ---
+
+func (c *Controller) SaveKeyGroupForm() error {
+	f := &c.KeyGroupForm
+	name := strings.TrimSpace(f.Name)
+	if name == "" {
+		f.ErrorMsg = "请输入分组名称"
+		return errors.New(f.ErrorMsg)
+	}
+	if _, err := c.Store.SaveSSHKeyGroup(c.ctx, core.SSHKeyGroup{ID: f.EditingID, Name: name}); err != nil {
+		f.ErrorMsg = vault.SanitizeLogText(err.Error())
+		return err
+	}
+	f.Open = false
+	f.ErrorMsg = ""
+	c.ReloadAllFromDB(c.ctx)
+	c.Notify("已保存分组 "+name, false)
+	return nil
+}
+
+func (c *Controller) DeleteKeyGroup(id string) {
+	if id == "" {
+		return
+	}
+	if err := c.Store.DeleteSSHKeyGroup(c.ctx, id); err != nil {
+		c.Notify(vault.SanitizeLogText(err.Error()), true)
+		return
+	}
+	if c.SelectedKeyGroupID == id {
+		c.SelectedKeyGroupID = ""
+	}
+	if c.KeyForm.GroupID == id {
+		c.KeyForm.GroupID = ""
+	}
+	c.ReloadAllFromDB(c.ctx)
+	c.Notify("已删除密钥分组", false)
+}
+
+func (c *Controller) MoveSSHKeyToGroup(keyID, groupID string) error {
+	if keyID == "" {
+		return errors.New("密钥标识为空")
+	}
+	if err := c.Store.MoveSSHKey(c.ctx, keyID, groupID); err != nil {
+		c.Notify(vault.SanitizeLogText(err.Error()), true)
+		return err
+	}
+	c.ReloadAllFromDB(c.ctx)
+	c.Notify("已更新密钥分组", false)
+	return nil
 }
 
 func (c *Controller) DeleteSSHKey(k core.SSHKeyRecord) {
@@ -461,29 +787,41 @@ func (c *Controller) DeleteSnippet(id string) {
 }
 
 func (c *Controller) TriggerSnippet(sn core.Snippet) {
-	sess := c.ActiveSession()
-	if sess == nil || sess.PTY == nil {
+	connected := c.connectedSessions()
+	if len(connected) == 0 {
 		c.Notify("请先连接一台主机再发送片段", true)
 		return
 	}
 	vars := core.ExtractSnippetVars(sn.Template)
 	rendered := core.RenderSnippet(sn.Template, nil)
 	dangerous := core.IsDangerousCommand(rendered)
-	if len(vars) == 0 && !sn.RequireConfirm && !dangerous {
-		c.executeRenderedSnippet(sn, rendered)
+	if len(vars) == 0 && !sn.RequireConfirm && !dangerous && len(connected) < 2 {
+		c.executeRenderedSnippetToSessions(sn, rendered, c.defaultInputTargets())
 		return
 	}
 	vals := make(map[string]string, len(vars))
 	for _, v := range vars {
 		vals[v.Name] = v.Default
 	}
+	targetMode := 0
+	if c.BroadcastEnabled && len(c.activeBroadcastTargets()) > 0 {
+		targetMode = 1
+	}
+	selected := make(map[string]bool, len(connected))
+	if active := c.ActiveSession(); active != nil && active.State == SessionConnected && active.currentPTY() != nil {
+		selected[active.ID] = true
+	} else {
+		selected[connected[0].ID] = true
+	}
 	c.SnippetRun = SnippetRunModal{
-		Open:      true,
-		Snippet:   sn,
-		Vars:      vars,
-		Values:    vals,
-		Dangerous: dangerous,
-		Preview:   core.RenderSnippet(sn.Template, vals),
+		Open:             true,
+		Snippet:          sn,
+		Vars:             vars,
+		Values:           vals,
+		Dangerous:        dangerous,
+		Preview:          core.RenderSnippet(sn.Template, vals),
+		TargetMode:       targetMode,
+		SelectedSessions: selected,
 	}
 }
 
@@ -494,13 +832,32 @@ func (c *Controller) ConfirmSnippetRun() {
 	}
 	rendered := core.RenderSnippet(m.Snippet.Template, m.Values)
 	sn := m.Snippet
+	var targets []*Session
+	switch m.TargetMode {
+	case 1:
+		targets = c.activeBroadcastTargets()
+		if len(targets) == 0 {
+			if s := c.ActiveSession(); s != nil && s.currentPTY() != nil {
+				targets = []*Session{s}
+			}
+		}
+	case 2:
+		for _, s := range c.connectedSessions() {
+			if m.SelectedSessions[s.ID] {
+				targets = append(targets, s)
+			}
+		}
+	default:
+		if s := c.ActiveSession(); s != nil && s.currentPTY() != nil {
+			targets = []*Session{s}
+		}
+	}
 	m.Open = false
-	c.executeRenderedSnippet(sn, rendered)
+	c.executeRenderedSnippetToSessions(sn, rendered, targets)
 }
 
-func (c *Controller) executeRenderedSnippet(sn core.Snippet, cmd string) {
-	sess := c.ActiveSession()
-	if sess == nil || sess.PTY == nil {
+func (c *Controller) executeRenderedSnippetToSessions(sn core.Snippet, cmd string, targets []*Session) {
+	if len(targets) == 0 {
 		c.Notify("活跃 SSH 会话已断开", true)
 		return
 	}
@@ -508,13 +865,48 @@ func (c *Controller) executeRenderedSnippet(sn core.Snippet, cmd string) {
 	if sn.AutoEnter && !strings.HasSuffix(payload, "\n") && !strings.HasSuffix(payload, "\r") {
 		payload += "\r"
 	}
-	_, _ = sess.PTY.Write([]byte(payload))
+	sent := c.writeBytesToSessions([]byte(payload), targets)
+	if sent == 0 {
+		c.Notify("活跃 SSH 会话已断开", true)
+		return
+	}
 	c.TermSnippetsOpen = false
-	c.ActiveTab = TabTerminal
-	c.Notify("已发送："+sn.Title, false)
+	c.SwitchTab(TabTerminal)
+	if sent > 1 {
+		c.Notify(c.trf("已发送到 %d 台主机", sent), false)
+	} else {
+		c.Notify("已发送："+sn.Title, false)
+	}
 }
 
 // --- Port Forwards (-L / -R / -D) ---
+
+func (c *Controller) OpenEditForwardForm(rule core.PortForwardRule) {
+	kindIdx := 0
+	switch rule.Kind {
+	case "R":
+		kindIdx = 1
+	case "D":
+		kindIdx = 2
+	}
+	targetPort := ""
+	if rule.TargetPort > 0 {
+		targetPort = strconv.Itoa(rule.TargetPort)
+	}
+	c.ForwardForm = ForwardFormState{
+		Open:         true,
+		EditingID:    rule.ID,
+		Name:         rule.Name,
+		ConnectionID: rule.ConnectionID,
+		KindIdx:      kindIdx,
+		BindAddr:     rule.BindAddr,
+		BindPort:     strconv.Itoa(rule.BindPort),
+		TargetHost:   rule.TargetHost,
+		TargetPort:   targetPort,
+		Standalone:   rule.Standalone,
+		AutoStart:    rule.AutoStart,
+	}
+}
 
 func (c *Controller) SaveForwardForm() error {
 	f := &c.ForwardForm
@@ -547,6 +939,10 @@ func (c *Controller) SaveForwardForm() error {
 	if name == "" {
 		name = fmt.Sprintf("-%s %s:%d", kind, bindAddr, bindPort)
 	}
+	wasActive := f.EditingID != "" && c.Tunnels.Stats(f.EditingID).Active
+	if wasActive {
+		c.StopPortForward(f.EditingID)
+	}
 	rule := core.PortForwardRule{
 		ID:           f.EditingID,
 		ConnectionID: f.ConnectionID,
@@ -566,7 +962,11 @@ func (c *Controller) SaveForwardForm() error {
 	f.Open = false
 	f.ErrorMsg = ""
 	c.ReloadAllFromDB(c.ctx)
-	c.Notify("已保存端口转发 "+name, false)
+	if wasActive {
+		c.Notify("已更新并停止原转发，可重新启动", false)
+	} else {
+		c.Notify("已保存端口转发 "+name, false)
+	}
 	return nil
 }
 
@@ -719,6 +1119,7 @@ func (c *Controller) CheckBiometricAvailabilityAsync() {
 					c.LoadSyncState(c.ctx)
 				}
 				c.RefreshSyncStatusAsync()
+				c.onVaultUnlocked()
 			}
 		})
 	}()
@@ -757,6 +1158,7 @@ func (c *Controller) UnlockWithPasswordAsync(passphrase string) {
 			c.VaultState.UnlockError = ""
 			c.LoadSyncState(c.ctx)
 			c.RefreshSyncStatusAsync()
+			c.onVaultUnlocked()
 			c.Notify("保险箱已解锁", false)
 		})
 	}()
@@ -787,6 +1189,7 @@ func (c *Controller) UnlockWithBiometricAsync() {
 				c.VaultState.UnlockError = ""
 				c.LoadSyncState(c.ctx)
 				c.RefreshSyncStatusAsync()
+				c.onVaultUnlocked()
 			})
 			return
 		}
@@ -821,6 +1224,7 @@ func (c *Controller) UnlockWithBiometricAsync() {
 			c.VaultState.UnlockError = ""
 			c.LoadSyncState(c.ctx)
 			c.RefreshSyncStatusAsync()
+			c.onVaultUnlocked()
 			c.Notify("生物识别解锁成功", false)
 		})
 	}()
@@ -899,6 +1303,7 @@ func (c *Controller) LockVaultNow() {
 		c.Vault.Lock()
 		c.VaultState.Locked = true
 		c.syncVaultLocked()
+		c.onVaultLockedUpdate()
 		c.clearSensitiveUIState()
 		c.Invalidate()
 		return
@@ -909,6 +1314,7 @@ func (c *Controller) LockVaultNow() {
 	}
 	c.VaultState.BioGateLocked = true
 	c.syncVaultLocked()
+	c.onVaultLockedUpdate()
 	c.clearSensitiveUIState()
 	c.Invalidate()
 }
@@ -1085,11 +1491,17 @@ func (c *Controller) finishSyncOp(epoch uint64, opCtx context.Context, opCancel 
 		if fn != nil {
 			fn()
 		}
+		if c.syncAutoQueued && !c.SyncState.Busy && !c.SyncState.ConflictsOpen && !c.SyncState.ConfirmOpen && c.canAutoSync() {
+			c.syncAutoQueued = false
+			c.syncNowInternal(true)
+		}
 	})
 }
 
 func (c *Controller) syncVaultLocked() {
 	c.cancelSyncOperations()
+	c.cancelSyncDevices()
+	c.stopAutoSyncWatcher(false)
 	c.syncEpoch++
 	c.CancelMobileCaptcha()
 	c.syncRemote = nil
@@ -1101,6 +1513,11 @@ func (c *Controller) syncVaultLocked() {
 	c.SyncState.Snapshots = nil
 	c.SyncState.SnapshotsLoading = false
 	c.SyncState.SnapshotsError = ""
+	c.SyncState.Devices = nil
+	c.SyncState.DevicesOpen = false
+	c.SyncState.DevicesLoading = false
+	c.SyncState.DevicesError = ""
+	c.SyncState.DeviceRevokingID = ""
 	c.SyncState.pendingPKCE = mobileSyncPKCE{}
 	c.SyncState.Busy = false
 	c.SyncState.StatusText = ""
@@ -1645,6 +2062,8 @@ func (c *Controller) SwitchSyncBackendAsync(mode mewosync.BackendMode) {
 	if cfg.Backend == mode {
 		return
 	}
+	c.stopAutoSyncWatcher(false)
+	c.cancelSyncDevices()
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
 		posted := false
@@ -1694,8 +2113,9 @@ func (c *Controller) SwitchSyncBackendAsync(mode mewosync.BackendMode) {
 				return
 			}
 			c.LoadSyncState(c.ctx)
+			c.reconcileAutoSyncWatcher()
 			c.RefreshSyncStatusAsync()
-			c.Notify("已切换同步后端", false)
+			c.Notify(c.tr("已切换同步后端"), false)
 		})
 	}()
 }
@@ -1706,6 +2126,8 @@ func (c *Controller) DetachSyncAsync() {
 		return
 	}
 	cfg := c.SyncState.Config
+	c.stopAutoSyncWatcher(false)
+	c.cancelSyncDevices()
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
 		posted := false
@@ -1745,7 +2167,8 @@ func (c *Controller) DetachSyncAsync() {
 				return
 			}
 			c.LoadSyncState(c.ctx)
-			c.Notify("已解除云端同步关联", false)
+			c.reconcileAutoSyncWatcher()
+			c.Notify(c.tr("已解除云端同步关联"), false)
 		})
 	}()
 }
@@ -1771,6 +2194,8 @@ func (c *Controller) ExecuteConfirmedSyncAction() {
 		c.RestoreSyncSnapshotAsync(target)
 	case "detach":
 		c.DetachSyncAsync()
+	case "revoke_device":
+		c.RevokeSyncDeviceAsync(target)
 	}
 }
 
@@ -2635,7 +3060,8 @@ func (c *Controller) completeMewoCloudAuthSession(
 				c.SyncState.StatusText = ""
 				c.SyncState.StatusIsError = false
 			}
-			c.Notify("已登录 MewoCloud："+c.MaskText(sess.User.Email), false)
+			c.reconcileAutoSyncWatcher()
+			c.Notify(c.tr("已登录 MewoCloud：")+c.MaskText(sess.User.Email), false)
 		})
 	}()
 }
@@ -2644,6 +3070,8 @@ func (c *Controller) LogoutMewoCloudAsync() {
 	if c.SyncState.Busy {
 		return
 	}
+	c.stopAutoSyncWatcher(false)
+	c.cancelSyncDevices()
 	remote := c.syncRemote
 	cfg := c.SyncState.Config
 	epoch, opCtx, opCancel := c.beginSyncOperation()
@@ -2694,10 +3122,13 @@ func (c *Controller) LogoutMewoCloudAsync() {
 			c.SyncState.KeyInitialized = false
 			c.SyncState.KeyUnlocked = false
 			c.SyncState.Snapshots = nil
+			c.SyncState.Devices = nil
+			c.SyncState.DevicesOpen = false
 			c.SyncState.StatusText = ""
 			c.SyncState.StatusIsError = false
 			c.LoadSyncState(c.ctx)
-			c.Notify("已退出 MewoCloud 账号", false)
+			c.reconcileAutoSyncWatcher()
+			c.Notify(c.tr("已退出 MewoCloud 账号"), false)
 		})
 	}()
 }
@@ -2709,7 +3140,7 @@ func (c *Controller) SaveS3SyncConfigAsync() {
 		return
 	}
 	if c.Vault.IsLocked() {
-		c.Notify("请先解锁保险箱", true)
+		c.Notify(c.tr("请先解锁保险箱"), true)
 		return
 	}
 	if strings.TrimSpace(c.SyncState.S3Bucket) == "" || strings.TrimSpace(c.SyncState.S3AccessKey) == "" {
@@ -2743,6 +3174,7 @@ func (c *Controller) SaveS3SyncConfigAsync() {
 		prevCfg.S3.PathStyle != cfg.S3.PathStyle ||
 		(cfg.S3.Endpoint == "" && prevCfg.S3.Region != cfg.S3.Region)
 
+	c.stopAutoSyncWatcher(false)
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
 		posted := false
@@ -2814,8 +3246,9 @@ func (c *Controller) SaveS3SyncConfigAsync() {
 				return
 			}
 			c.LoadSyncState(c.ctx)
+			c.reconcileAutoSyncWatcher()
 			c.RefreshSyncStatusAsync()
-			c.Notify("已保存 S3 同步配置", false)
+			c.Notify(c.tr("已保存 S3 同步配置"), false)
 		})
 	}()
 }
@@ -2827,7 +3260,7 @@ func (c *Controller) SaveWebDAVSyncConfigAsync() {
 		return
 	}
 	if c.Vault.IsLocked() {
-		c.Notify("请先解锁保险箱", true)
+		c.Notify(c.tr("请先解锁保险箱"), true)
 		return
 	}
 	if strings.TrimSpace(c.SyncState.WebDAVURL) == "" {
@@ -2851,6 +3284,7 @@ func (c *Controller) SaveWebDAVSyncConfigAsync() {
 		prevCfg.WebDAV.Username != cfg.WebDAV.Username ||
 		prevCfg.WebDAV.Prefix != cfg.WebDAV.Prefix
 
+	c.stopAutoSyncWatcher(false)
 	epoch, opCtx, opCancel := c.beginSyncOperation()
 	go func() {
 		posted := false
@@ -2922,8 +3356,9 @@ func (c *Controller) SaveWebDAVSyncConfigAsync() {
 				return
 			}
 			c.LoadSyncState(c.ctx)
+			c.reconcileAutoSyncWatcher()
 			c.RefreshSyncStatusAsync()
-			c.Notify("已保存 WebDAV 同步配置", false)
+			c.Notify(c.tr("已保存 WebDAV 同步配置"), false)
 		})
 	}()
 }
@@ -2979,6 +3414,10 @@ func (c *Controller) applyPreparedSyncKeyResult(prep syncKeyPrepResult, opErr er
 }
 
 func (c *Controller) SyncNowAsync() {
+	c.syncNowInternal(false)
+}
+
+func (c *Controller) syncNowInternal(auto bool) {
 	if c.SyncState.Busy || c.syncEngine == nil || c.syncRemote == nil || c.Vault.IsLocked() {
 		return
 	}
@@ -2986,9 +3425,12 @@ func (c *Controller) SyncNowAsync() {
 	cfg := c.SyncState.Config
 	backend := cfg.Backend
 	needPrepare := !c.SyncState.KeyUnlocked
+	autoSnap := c.Prefs.AutoSnapshotOnSync
 	epoch, opCtx, opCancel := c.beginSyncOperation()
-	c.SyncState.StatusText = "正在同步…"
-	c.SyncState.StatusIsError = false
+	if !auto {
+		c.SyncState.StatusText = c.tr("正在同步…")
+		c.SyncState.StatusIsError = false
+	}
 
 	go func() {
 		posted := false
@@ -3019,12 +3461,23 @@ func (c *Controller) SyncNowAsync() {
 			defer cancel()
 			prep, err = c.runWithPreparedSyncKey(ctx, cfg, eng, needPrepare, func(runCtx context.Context) error {
 				var sErr error
-				res, sErr = eng.SyncWithSnapshot(runCtx, "")
+				if autoSnap {
+					label := "Android " + time.Now().Format("01-02 15:04")
+					res, sErr = eng.SyncWithSnapshot(runCtx, label)
+				} else {
+					res, sErr = eng.SyncDelta(runCtx)
+				}
 				return sErr
 			})
 			if opCtx.Err() != nil || c.Vault.IsLocked() {
 				aborted = true
 				return
+			}
+			conflicts, conflictsErr = eng.ListConflicts(opCtx)
+			sState, sStateErr = c.Store.LoadSyncState(opCtx)
+			conflictCount := res.ConflictCount
+			if !autoSnap && conflictsErr == nil {
+				conflictCount = len(conflicts)
 			}
 			rec = SyncLastRecord{
 				AtMS:            time.Now().UnixMilli(),
@@ -3033,7 +3486,7 @@ func (c *Controller) SyncNowAsync() {
 				ServerRev:       res.ServerRevAfter,
 				PushedCount:     res.PushedCount,
 				PulledCount:     res.PulledCount,
-				ConflictCount:   res.ConflictCount,
+				ConflictCount:   conflictCount,
 				SnapshotCreated: res.SnapshotCreated,
 			}
 			if res.Snapshot != nil && len(res.Snapshot.ID) <= 256 &&
@@ -3057,8 +3510,6 @@ func (c *Controller) SyncNowAsync() {
 			}
 			rec.Summary = vault.SanitizeLogText(summary)
 			_ = c.Store.SetPreference(opCtx, lastSyncPreferenceKey, rec)
-			conflicts, conflictsErr = eng.ListConflicts(opCtx)
-			sState, sStateErr = c.Store.LoadSyncState(opCtx)
 		}()
 		if aborted {
 			return
@@ -3083,19 +3534,23 @@ func (c *Controller) SyncNowAsync() {
 				clean := mobileSyncErrorText(backend, err)
 				c.SyncState.StatusText = clean
 				c.SyncState.StatusIsError = true
-				c.Notify("同步提示："+clean, true)
+				if !auto {
+					c.Notify(c.tr("同步提示：")+clean, true)
+				}
 				return
 			}
 			if rec.Outcome == "conflict" {
 				c.SyncState.StatusText = rec.Summary
 				c.SyncState.StatusIsError = true
-				c.Notify("同步存在待合并冲突："+rec.Summary, true)
+				c.Notify(c.tr("同步存在待合并冲突：")+rec.Summary, true)
 				c.RefreshSyncStatusAsync()
 				return
 			}
 			c.SyncState.StatusText = rec.Summary
 			c.SyncState.StatusIsError = false
-			c.Notify("同步完成："+rec.Summary, false)
+			if !auto {
+				c.Notify(c.tr("同步完成：")+rec.Summary, false)
+			}
 			c.RefreshSyncStatusAsync()
 		})
 	}()
@@ -3184,6 +3639,7 @@ func (c *Controller) ResolveAllSyncConflictsAsync(choice mewosync.ConflictResolu
 		}()
 		var (
 			n            int
+			skipped      int
 			err          error
 			prep         syncKeyPrepResult
 			conflicts    []storage.SyncConflict
@@ -3200,6 +3656,35 @@ func (c *Controller) ResolveAllSyncConflictsAsync(choice mewosync.ConflictResolu
 			ctx, cancel := context.WithTimeout(opCtx, 30*time.Second)
 			defer cancel()
 			prep, err = c.runWithPreparedSyncKey(ctx, cfg, eng, needPrepare, func(runCtx context.Context) error {
+				if choice == mewosync.ResolveKeepBoth {
+					rows, listErr := eng.ListConflicts(runCtx)
+					if listErr != nil {
+						return listErr
+					}
+					slices.SortStableFunc(rows, func(a, b storage.SyncConflict) int {
+						if (a.EntityType == "ssh_key_group") != (b.EntityType == "ssh_key_group") {
+							if a.EntityType == "ssh_key_group" {
+								return -1
+							}
+							return 1
+						}
+						return strings.Compare(a.ID, b.ID)
+					})
+					for _, row := range rows {
+						if row.EntityType == "known_host" || row.EntityType == "preference" {
+							skipped++
+							continue
+						}
+						if rErr := eng.ResolveConflict(runCtx, row.ID, mewosync.ResolveKeepBoth); rErr != nil {
+							return rErr
+						}
+						n++
+					}
+					if n == 0 && skipped > 0 {
+						return errors.New("主机指纹与偏好设置不支持保留两份，请逐条选择")
+					}
+					return nil
+				}
 				var rErr error
 				n, rErr = eng.ResolveAllConflicts(runCtx, choice)
 				return rErr
@@ -3225,11 +3710,15 @@ func (c *Controller) ResolveAllSyncConflictsAsync(choice mewosync.ConflictResolu
 				msg := mobileSyncErrorText(backend, err)
 				c.SyncState.StatusText = msg
 				c.SyncState.StatusIsError = true
-				c.Notify("批量处理失败："+msg, true)
+				c.Notify(c.tr("批量处理失败：")+msg, true)
 				return
 			}
 			c.ReloadAllFromDB(c.ctx)
-			c.Notify(fmt.Sprintf("已处理 %d 条冲突", n), false)
+			if skipped > 0 {
+				c.Notify(c.trf("已处理 %d 条冲突，跳过 %d 条不支持保留两份的条目", n, skipped), false)
+			} else {
+				c.Notify(c.trf("已处理 %d 条冲突", n), false)
+			}
 		})
 	}()
 }
@@ -3357,11 +3846,382 @@ func (c *Controller) RestoreSyncSnapshotAsync(id string) {
 
 func (c *Controller) DeleteKnownHost(hostPort string) {
 	if err := c.Store.DeleteKnownHost(c.ctx, hostPort); err != nil {
-		c.Notify("移除指纹失败："+err.Error(), true)
+		c.Notify(c.tr("移除指纹失败：")+err.Error(), true)
 		return
 	}
 	c.ReloadAllFromDB(c.ctx)
-	c.Notify("已移除已知主机指纹", false)
+	c.Notify(c.tr("已移除已知主机指纹"), false)
+}
+
+// --- Auto-Sync Watcher, Authorized Devices & Web Console ---
+
+const mobileSyncEventWindow = 350 * time.Millisecond
+
+// SaveAutoSyncPrefs persists auto-sync interval, auto-sync toggle, and
+// auto-snapshot toggle to both MobilePrefs and SyncConfig, then reconciles the
+// foreground auto-sync watcher.
+func (c *Controller) SaveAutoSyncPrefs() {
+	c.Prefs.normalize()
+	c.SyncState.Config.AutoSync = c.Prefs.AutoSyncEnabled
+	c.SyncState.Config.SyncIntervalSec = c.Prefs.AutoSyncIntervalSec
+	c.SavePrefs()
+	if c.Store != nil && !c.closed.Load() {
+		cfg := c.SyncState.Config
+		_ = c.Store.SetPreference(c.ctx, mewosync.ConfigPreferenceKey, cfg)
+	}
+	c.stopAutoSyncWatcher(false)
+	c.reconcileAutoSyncWatcher()
+}
+
+func (c *Controller) canAutoSync() bool {
+	if c.closed.Load() || c.appSuspended || c.IsLockScreenVisible() || c.Vault == nil || c.Vault.IsLocked() {
+		return false
+	}
+	if !c.Prefs.AutoSyncEnabled || c.syncRemote == nil || c.syncEngine == nil {
+		return false
+	}
+	if c.SyncState.Config.Backend == mewosync.BackendOff || c.SyncState.Config.Backend == "" {
+		return false
+	}
+	if c.SyncState.Config.Backend == mewosync.BackendMewoCloud && !c.SyncState.SignedIn {
+		return false
+	}
+	if c.SyncState.KeyInitialized && !c.SyncState.KeyUnlocked {
+		return false
+	}
+	return true
+}
+
+// IsAutoSyncWatcherRunning reports whether a foreground auto-sync watcher goroutine is active.
+func (c *Controller) IsAutoSyncWatcherRunning() bool {
+	return c.syncAutoCancel != nil
+}
+
+func (c *Controller) reconcileAutoSyncWatcher() {
+	if !c.canAutoSync() {
+		c.stopAutoSyncWatcher(false)
+		return
+	}
+	c.startAutoSyncWatcher()
+}
+
+func (c *Controller) startAutoSyncWatcher() {
+	if c.syncAutoCancel != nil || !c.canAutoSync() {
+		return
+	}
+	remote := c.syncRemote
+	eng := c.syncEngine
+	interval := time.Duration(c.Prefs.AutoSyncIntervalSec) * time.Second
+	if interval < 30*time.Second {
+		interval = 60 * time.Second
+	}
+	if c.syncAutoIntervalOverride > 0 {
+		interval = c.syncAutoIntervalOverride
+	}
+
+	watchCtx, watchCancel := context.WithCancel(c.ctx)
+	done := make(chan struct{})
+	prevDone := c.syncAutoDone
+	c.syncAutoCancel = watchCancel
+	c.syncAutoDone = done
+
+	cloud, isCloud := remote.(*mewosync.MewoCloudProvider)
+	queue := func(rev int64, periodic bool) {
+		if watchCtx.Err() != nil {
+			return
+		}
+		c.postUI(func() {
+			if watchCtx.Err() != nil || c.syncEngine != eng || !c.canAutoSync() {
+				return
+			}
+			if !periodic && rev > 0 && rev <= c.SyncState.RemoteRev {
+				return
+			}
+			if c.SyncState.Busy || c.SyncState.ConflictsOpen || c.SyncState.ConfirmOpen {
+				c.syncAutoQueued = true
+				return
+			}
+			c.syncNowInternal(true)
+		})
+	}
+
+	go func() {
+		defer close(done)
+		if prevDone != nil {
+			select {
+			case <-prevDone:
+			case <-watchCtx.Done():
+				return
+			}
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		var stream <-chan error
+		if isCloud {
+			resCh := make(chan error, 1)
+			go func() {
+				resCh <- watchMobileCloudEvents(watchCtx, cloud, func(rev int64) { queue(rev, false) })
+			}()
+			stream = resCh
+		}
+
+		for {
+			select {
+			case <-watchCtx.Done():
+				if stream != nil {
+					<-stream
+				}
+				return
+			case <-ticker.C:
+				queue(0, true)
+			case err := <-stream:
+				if errors.Is(err, mewosync.ErrUnauthorized) && watchCtx.Err() == nil {
+					c.postUI(func() {
+						if watchCtx.Err() != nil || c.syncEngine != eng {
+							return
+						}
+						c.stopAutoSyncWatcher(false)
+						c.SyncState.KeyUnlocked = false
+						msg := mobileSyncErrorText(mewosync.BackendMewoCloud, mewosync.ErrUnauthorized)
+						c.SyncState.StatusText = msg
+						c.SyncState.StatusIsError = true
+						c.Notify(msg, true)
+					})
+				}
+				return
+			}
+		}
+	}()
+}
+
+func (c *Controller) stopAutoSyncWatcher(wait bool) {
+	if c.syncAutoCancel != nil {
+		c.syncAutoCancel()
+		c.syncAutoCancel = nil
+	}
+	c.syncAutoQueued = false
+	done := c.syncAutoDone
+	if wait && done != nil {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+			if c.syncAutoDone == done {
+				c.syncAutoDone = nil
+			}
+		case <-timer.C:
+		}
+	}
+}
+
+func watchMobileCloudEvents(ctx context.Context, cloud *mewosync.MewoCloudProvider, queue func(int64)) error {
+	delay := time.Second
+	for ctx.Err() == nil {
+		events, err := cloud.SubscribeEvents(ctx)
+		if errors.Is(err, mewosync.ErrUnauthorized) {
+			return err
+		}
+		if err == nil {
+			delay = time.Second
+			if err := debounceMobileSyncEvents(ctx, events, cloud, queue); err != nil {
+				return err
+			}
+		}
+		retry := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			retry.Stop()
+			return ctx.Err()
+		case <-retry.C:
+		}
+		delay = min(2*delay, 15*time.Second)
+	}
+	return ctx.Err()
+}
+
+func debounceMobileSyncEvents(ctx context.Context, events <-chan mewosync.SyncEvent, cloud *mewosync.MewoCloudProvider, queue func(int64)) error {
+	timer := time.NewTimer(mobileSyncEventWindow)
+	timer.Stop()
+	defer timer.Stop()
+	var ready <-chan time.Time
+	var rev int64
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ev, ok := <-events:
+			if !ok {
+				if ready != nil && ctx.Err() == nil {
+					queue(rev)
+				}
+				return nil
+			}
+			if ev.OriginDeviceID != "" && ev.OriginDeviceID == cloud.Session().DeviceID {
+				continue
+			}
+			rev = max(rev, ev.ServerRev)
+			if ready == nil {
+				timer.Reset(mobileSyncEventWindow)
+				ready = timer.C
+			}
+		case <-ready:
+			queue(rev)
+			ready, rev = nil, 0
+		}
+	}
+}
+
+func mobileSyncWebURL(endpoint, webURL string) string {
+	if w := strings.TrimRight(strings.TrimSpace(webURL), "/"); w != "" {
+		return w
+	}
+	return normalizeMobileSyncServer(endpoint)
+}
+
+// OpenMewoCloudWebConsole opens the configured HTTPS MewoCloud web console in the system browser.
+func (c *Controller) OpenMewoCloudWebConsole() {
+	base := mobileSyncWebURL(c.SyncState.Config.MewoCloud.Endpoint, c.SyncState.Config.MewoCloud.WebURL)
+	target := base + "/console"
+	if err := mobileupdate.ValidateHTTPSURL(target); err != nil {
+		c.Notify(c.tr("无法打开网页控制台，请检查安全 HTTPS 地址"), true)
+		return
+	}
+	c.OpenExternalURL(target)
+}
+
+func (c *Controller) cancelSyncDevices() {
+	c.syncDevicesEpoch++
+	if c.syncDevicesCancel != nil {
+		c.syncDevicesCancel()
+		c.syncDevicesCancel = nil
+	}
+	c.SyncState.DevicesLoading = false
+	c.SyncState.DeviceRevokingID = ""
+}
+
+// OpenSyncDevicesSheet opens the authorized devices sheet and refreshes the remote list.
+func (c *Controller) OpenSyncDevicesSheet() {
+	c.SyncState.DevicesOpen = true
+	c.RefreshSyncDevicesAsync()
+}
+
+// RefreshSyncDevicesAsync loads authorized MewoCloud devices off the UI thread.
+func (c *Controller) RefreshSyncDevicesAsync() {
+	cloud, ok := c.syncRemote.(*mewosync.MewoCloudProvider)
+	if !ok || cloud == nil || !c.SyncState.SignedIn || c.IsLockScreenVisible() {
+		c.SyncState.DevicesLoading = false
+		c.SyncState.DevicesError = c.tr("请先登录 MewoCloud")
+		return
+	}
+	c.cancelSyncDevices()
+	epoch := c.syncDevicesEpoch
+	opCtx, opCancel := context.WithCancel(c.ctx)
+	c.syncDevicesCancel = opCancel
+	c.SyncState.DevicesLoading = true
+	c.SyncState.DevicesError = ""
+
+	go func() {
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
+		reqCtx, reqCancel := context.WithTimeout(opCtx, 15*time.Second)
+		devices, err := cloud.ListDevices(reqCtx)
+		reqCancel()
+		if opCtx.Err() != nil {
+			return
+		}
+		posted = c.postUI(func() {
+			canceled := opCtx.Err() != nil
+			opCancel()
+			if canceled || c.syncDevicesEpoch != epoch || c.IsLockScreenVisible() {
+				return
+			}
+			c.syncDevicesCancel = nil
+			c.SyncState.DevicesLoading = false
+			if err != nil {
+				c.SyncState.DevicesError = mobileSyncErrorText(mewosync.BackendMewoCloud, err)
+				return
+			}
+			c.SyncState.Devices = devices
+			c.SyncState.DevicesError = ""
+		})
+	}()
+}
+
+// RevokeSyncDeviceAsync revokes a non-current MewoCloud device and refreshes the list.
+func (c *Controller) RevokeSyncDeviceAsync(deviceID string) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" || c.SyncState.DeviceRevokingID != "" || c.IsLockScreenVisible() {
+		return
+	}
+	for _, d := range c.SyncState.Devices {
+		if d.ID == deviceID && d.Current {
+			c.Notify(c.tr("无法撤销当前使用中的设备"), true)
+			return
+		}
+	}
+	cloud, ok := c.syncRemote.(*mewosync.MewoCloudProvider)
+	if !ok || cloud == nil || !c.SyncState.SignedIn {
+		return
+	}
+	c.cancelSyncDevices()
+	epoch := c.syncDevicesEpoch
+	opCtx, opCancel := context.WithCancel(c.ctx)
+	c.syncDevicesCancel = opCancel
+	c.SyncState.DeviceRevokingID = deviceID
+	c.SyncState.DevicesError = ""
+
+	go func() {
+		posted := false
+		defer func() {
+			if !posted {
+				opCancel()
+			}
+		}()
+		reqCtx, reqCancel := context.WithTimeout(opCtx, 15*time.Second)
+		err := cloud.RevokeDevice(reqCtx, deviceID)
+		var devices []mewosync.DeviceInfo
+		var listErr error
+		if err == nil && opCtx.Err() == nil {
+			devices, listErr = cloud.ListDevices(reqCtx)
+		}
+		reqCancel()
+		if opCtx.Err() != nil {
+			return
+		}
+		posted = c.postUI(func() {
+			canceled := opCtx.Err() != nil
+			opCancel()
+			if canceled || c.syncDevicesEpoch != epoch || c.IsLockScreenVisible() {
+				return
+			}
+			c.syncDevicesCancel = nil
+			c.SyncState.DeviceRevokingID = ""
+			if err != nil {
+				msg := mobileSyncErrorText(mewosync.BackendMewoCloud, err)
+				c.SyncState.DevicesError = msg
+				c.Notify(c.tr("撤销设备失败：")+msg, true)
+				return
+			}
+			if listErr == nil {
+				c.SyncState.Devices = devices
+			} else {
+				kept := make([]mewosync.DeviceInfo, 0, len(c.SyncState.Devices))
+				for _, d := range c.SyncState.Devices {
+					if d.ID != deviceID {
+						kept = append(kept, d)
+					}
+				}
+				c.SyncState.Devices = kept
+			}
+			c.SyncState.DevicesError = ""
+			c.Notify(c.tr("已撤销设备授权"), false)
+		})
+	}()
 }
 
 func isAssociatedSyncBackend(backend string) bool {

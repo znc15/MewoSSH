@@ -1,8 +1,11 @@
 package assets
 
 import (
+	"bytes"
+	"io/fs"
 	"slices"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -75,5 +78,29 @@ func TestEmbeddedFonts(t *testing.T) {
 				checkGlyph(r)
 			}
 		})
+	}
+}
+
+func TestEmbeddedFontsFS(t *testing.T) {
+	fsys := EmbeddedFontsFS()
+	expected := map[string][]byte{
+		"JetBrainsMonoNerdFontMono-Regular.ttf": jbNerdMonoRegularTTF,
+		"JetBrainsMono-Regular.ttf":             jbMonoRegularTTF,
+		"HarmonyOS_Sans_SC_Regular.ttf":         harmonyRegularTTF,
+		"HarmonyOS_Sans_SC_Bold.ttf":            harmonyBoldTTF,
+	}
+	names := make([]string, 0, len(expected))
+	for name, want := range expected {
+		names = append(names, name)
+		got, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			t.Fatalf("ReadFile(%q): %v", name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("ReadFile(%q) bytes mismatch: got %d bytes, want %d bytes", name, len(got), len(want))
+		}
+	}
+	if err := fstest.TestFS(fsys, names...); err != nil {
+		t.Fatalf("fstest.TestFS(EmbeddedFontsFS): %v", err)
 	}
 }

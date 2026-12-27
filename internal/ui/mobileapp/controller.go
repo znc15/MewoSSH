@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mewossh/internal/core"
+	"mewossh/internal/mobileupdate"
 	"mewossh/internal/monitor"
 	mewosftp "mewossh/internal/sftp"
 	mewossh "mewossh/internal/ssh"
@@ -60,20 +61,24 @@ const (
 
 // Session represents one active or reconnecting SSH connection on mobile.
 type Session struct {
-	ID              string
-	Title           string
-	ConnCfg         core.Connection
-	State           SessionState
-	StepText        string
-	ErrorMsg        string
-	RTTText         string
-	Retries         int
-	dialGen         uint64
-	ReconnectTimer  *time.Timer
-	CancelDial      context.CancelFunc
-	stopBgMu        sync.Mutex
-	StopBgCh        chan struct{}
-	stopBgClosed    bool
+	ID                   string
+	Title                string
+	ConnCfg              core.Connection
+	State                SessionState
+	StepText             string
+	ErrorMsg             string
+	RTTText              string
+	ConnectProgress      float32
+	ConnectCancelled     bool
+	Retries              int
+	ReconnectAt          time.Time
+	AutoReconnectStopped bool
+	dialGen              uint64
+	ReconnectTimer       *time.Timer
+	CancelDial           context.CancelFunc
+	stopBgMu             sync.Mutex
+	StopBgCh             chan struct{}
+	stopBgClosed         bool
 
 	ioMu         sync.RWMutex
 	DialRes      *mewossh.DialResult
@@ -88,8 +93,13 @@ type Session struct {
 	SFTPLoading     bool
 	SFTPError       string
 	lastOSC         string
+	Visits          SFTPDirectoryVisits
+
+	SearchIndex int
+	SearchCount int
 
 	Metrics          core.HostMetricsSnapshot
+	MetricHistory    MetricHistory
 	ServerDetail     *core.ServerDetailSnapshot
 	Processes        []monitor.Process
 	ProcessLoading   bool
@@ -144,9 +154,12 @@ type RemoteEditorState struct {
 	FileName              string
 	RemotePath            string
 	Snapshot              mewosftp.RemoteTextSnapshot
+	OriginalContent       string
 	Content               string
 	Loading               bool
 	Saving                bool
+	ShowDiff              bool
+	DiscardConfirmOpen    bool
 	HasConflict           bool
 	ConflictLatest        string
 	ConflictLatestModTime time.Time
@@ -198,6 +211,7 @@ type conflictPromptReply struct {
 type HostFormState struct {
 	Open          bool
 	EditingID     string
+	FolderID      string
 	Name          string
 	GroupName     string
 	Host          string
@@ -216,20 +230,72 @@ type HostFormState struct {
 	Favorite      bool
 	LegacyCrypto  bool
 	MonitorOn     bool
+	Testing       bool
+	TestOK        bool
+	TestMsg       string
+	Saving        bool
 	ErrorMsg      string
+}
+
+// FolderFormState backs creating or renaming a host folder (depth <= 3).
+type FolderFormState struct {
+	Open      bool
+	EditingID string
+	Name      string
+	ParentID  string
+	ErrorMsg  string
+}
+
+// MultiImportState backs ~/.ssh/config and multi-client batch session import.
+type MultiImportState struct {
+	Open           bool
+	InputMode      int // 0: 粘贴配置文本, 1: 从文件选择
+	Kind           core.ImportSourceKind
+	PasteText      string
+	SourcePath     string
+	TargetFolderID string
+	Picking        bool
+	Scanning       bool
+	Importing      bool
+	Sessions       []core.ImportedSession
+	Selected       []bool
+	Warnings       []string
+	ErrorMsg       string
+}
+
+func (m *MultiImportState) busy() bool {
+	return m.Picking || m.Scanning || m.Importing
+}
+
+// PendingPasteState backs multiline clipboard paste confirmation.
+type PendingPasteState struct {
+	Open                 bool
+	Text                 string
+	LineCount            int
+	StripTrailingNewline bool
 }
 
 // KeyFormState backs generating or importing SSH keys on mobile.
 type KeyFormState struct {
-	Open       bool
-	Mode       int // 0: 生成密钥, 1: 粘贴导入
-	Name       string
-	AlgoIdx    int // 0: Ed25519, 1: RSA 3072, 2: RSA 4096, 3: ECDSA P-256
-	Comment    string
-	Passphrase string
-	RawPrivate string
-	Busy       bool
-	ErrorMsg   string
+	Open           bool
+	Mode           int // 0: 生成密钥, 1: 粘贴/文件导入
+	GroupID        string
+	Name           string
+	AlgoIdx        int // 0: Ed25519, 1: RSA 3072, 2: RSA 4096, 3: ECDSA P-256
+	Comment        string
+	Passphrase     string
+	RawPrivate     string
+	ImportFilePath string
+	Busy           bool
+	ErrorMsg       string
+}
+
+// KeyGroupFormState backs creating or renaming an SSH key group.
+type KeyGroupFormState struct {
+	Open      bool
+	EditingID string
+	Name      string
+	ErrorMsg  string
 }
 
 // SnippetFormState backs creating/editing command snippets.
@@ -247,12 +313,14 @@ type SnippetFormState struct {
 
 // SnippetRunModal prompts for snippet template variables or dangerous command confirmation.
 type SnippetRunModal struct {
-	Open      bool
-	Snippet   core.Snippet
-	Vars      []core.TemplateVar
-	Values    map[string]string
-	Dangerous bool
-	Preview   string
+	Open             bool
+	Snippet          core.Snippet
+	Vars             []core.TemplateVar
+	Values           map[string]string
+	Dangerous        bool
+	Preview          string
+	TargetMode       int // 0: 当前会话, 1: 广播目标, 2: 自定义多选
+	SelectedSessions map[string]bool
 }
 
 // ForwardFormState backs creating/editing -L/-R/-D port forward rules.
@@ -340,8 +408,15 @@ type SyncUIState struct {
 	ConfirmOpen       bool
 	ConfirmTitle      string
 	ConfirmMessage    string
-	ConfirmActionKind string // "use_all_remote" | "restore_snapshot" | "detach"
+	ConfirmActionKind string // "use_all_remote" | "restore_snapshot" | "detach" | "revoke_device"
 	ConfirmTargetID   string
+
+	// Authorized devices (MewoCloud)
+	Devices          []mewosync.DeviceInfo
+	DevicesOpen      bool
+	DevicesLoading   bool
+	DevicesError     string
+	DeviceRevokingID string
 
 	// Auth form fields & verification workflow
 	AuthSheetOpen     bool
@@ -428,9 +503,15 @@ type Controller struct {
 	SystemDark bool
 	Prefs      MobilePrefs
 
-	// Navigation
+	// Navigation & native motion
 	ActiveTab     int
 	ActiveToolTab int
+	prevActiveTab int
+	tabSlideDir   float32
+	prevToolTab   int
+	toolSlideDir  float32
+	Splash        MobileSplashState
+	ThemeWipe     MobileThemeWipeState
 
 	// Assets loaded from SQLite
 	Connections []core.Connection
@@ -442,83 +523,151 @@ type Controller struct {
 	Snippets    []core.Snippet
 	KnownHosts  []core.KnownHostRecord
 
-	// Hosts filter & quick connect
+	// Hosts filter, folders, quick connect & batch import
 	HostSearch        string
+	SelectedFolderID  string
 	SelectedGroup     string
 	SelectedTag       string
+	FolderSheetOpen   bool
+	FolderForm        FolderFormState
+	MultiImport       MultiImportState
 	QuickConnectOpen  bool
 	QuickConnectInput string
 	QuickConnectErr   string
 	HostActionTarget  *core.Connection
 	HostActionOpen    bool
 	HostForm          HostFormState
+	hostTestEpoch     uint64
+	hostTestCancel    context.CancelFunc
 
 	// Active SSH sessions & mobile terminal toolbar state
-	Sessions         []*Session
-	ActiveSessionID  string
-	StickyCtrl       bool
-	StickyAlt        bool
-	TermSearchOpen   bool
-	TermSearchQuery  string
-	TermSnippetsOpen bool
-	TermMoreOpen     bool
+	Sessions             []*Session
+	ActiveSessionID      string
+	StickyCtrl           bool
+	StickyAlt            bool
+	TermSearchOpen       bool
+	TermSearchQuery      string
+	TermSnippetsOpen     bool
+	TermMoreOpen         bool
+	TermDisplaySheetOpen bool
+	PendingPaste         PendingPasteState
+	BroadcastEnabled     bool
+	BroadcastTargets     map[string]bool
+	BroadcastSheetOpen   bool
+	TermCmdBarOpen       bool
+	TermCmdInput         string
+	TermCmdHistory       []string
+	TermCmdHistIdx       int
 
-	// SFTP & Remote Editor & Transfers
-	SFTPFilter        string
-	SFTPActionTarget  *mewosftp.FileEntry
-	SFTPActionOpen    bool
-	SFTPCreateOpen    bool
-	SFTPCreateIsDir   bool
-	SFTPCreateName    string
-	SFTPRenameOpen    bool
-	SFTPRenameFrom    string
-	SFTPRenameTo      string
-	SFTPChmodOpen     bool
-	SFTPChmodPath     string
-	SFTPChmodOctal    string
-	RemoteEditor      RemoteEditorState
-	TransfersSheet    bool
-	TransfersMu       sync.Mutex
-	Transfers         []*TransferTask
+	// SFTP & Remote Editor, Places, Search, Tail & Transfers
+	SFTPFilter          string
+	SFTPPathEditing     bool
+	SFTPPathInput       string
+	SFTPPlacesSheetOpen bool
+	SFTPPlacesTab       int // 0: 收藏, 1: 常用, 2: 最近
+	SFTPUploadMenuOpen  bool
+	SFTPPlaces          map[string]SFTPDirectoryVisits
+	sftpPlacesSaveMu    sync.Mutex
+	sftpPlacesWriteMu   sync.Mutex
+	sftpPlacesSaveSeq   uint64
+	sftpPlacesPending   map[string]SFTPDirectoryVisits
+	RemoteSearch        RemoteSearchState
+	TailViewer          TailViewerState
+	SFTPActionTarget    *mewosftp.FileEntry
+	SFTPActionOpen      bool
+	SFTPCreateOpen      bool
+	SFTPCreateIsDir     bool
+	SFTPCreateName      string
+	SFTPRenameOpen      bool
+	SFTPRenameFrom      string
+	SFTPRenameTo        string
+	SFTPChmodOpen       bool
+	SFTPChmodPath       string
+	SFTPChmodOctal      string
+	RemoteEditor        RemoteEditorState
+	TransfersSheet      bool
+	TransfersMu         sync.Mutex
+	Transfers           []*TransferTask
 
-	// Tools modals & confirmations
+	// Tools modals, monitor history, process table, 8-tab server detail & key groups
 	KeyForm            KeyFormState
+	SelectedKeyGroupID string
+	KeyGroupSheetOpen  bool
+	KeyGroupForm       KeyGroupFormState
+	KeyDetailOpen      bool
+	KeyDetailID        string
 	SnippetSearch      string
+	SnippetFavOnly     bool
+	SnippetCategory    string
 	SnippetForm        SnippetFormState
 	SnippetRun         SnippetRunModal
 	ForwardForm        ForwardFormState
 	ProxySheetOpen     bool
 	ProxyForm          ProxyFormState
 	KnownHostsOpen     bool
+	HistoryExpanded    bool
+	ProcessSearch      string
+	ProcessSortIdx     int // 0: CPU, 1: 内存, 2: PID
+	ProcessPage        int
 	PendingEndProc     *monitor.Process
 	PendingEndProcOpen bool
 	DetailSheetOpen    bool
+	DetailTab          int
+	detailSlideDir     float32
+	DetailPortFilter   string
+	IPPurity           IPPurityState
 
 	// Sync & Vault UI state
-	SyncState         SyncUIState
-	VaultState        VaultUIState
-	syncEngine        *mewosync.Engine
-	syncRemote        mewosync.RemoteProvider
-	syncEpoch         uint64
-	syncRefreshCancel context.CancelFunc
-	syncOpCancel      context.CancelFunc
-	syncWorkerMu      sync.Mutex
+	SyncState                SyncUIState
+	VaultState               VaultUIState
+	syncEngine               *mewosync.Engine
+	syncRemote               mewosync.RemoteProvider
+	syncEpoch                uint64
+	syncRefreshCancel        context.CancelFunc
+	syncOpCancel             context.CancelFunc
+	syncWorkerMu             sync.Mutex
+	syncDevicesEpoch         uint64
+	syncDevicesCancel        context.CancelFunc
+	syncAutoCancel           context.CancelFunc
+	syncAutoDone             chan struct{}
+	syncAutoQueued           bool
+	syncAutoIntervalOverride time.Duration
+	appSuspended             bool
+
+	// Settings search & custom accent input state
+	SettingsSearch    string
+	CustomAccentInput string
+
+	// In-app Android updates & About
+	UpdateState      UpdateUIState
+	UpdateClient     *mobileupdate.Client
+	APKInstaller     mobileupdate.APKInstaller
+	appVersion       string
+	updateEpoch      uint64
+	updateCancel     context.CancelFunc
+	updateFileMu     sync.Mutex
+	updateCacheDir   string
+	AboutLicenseOpen bool
 
 	// Standalone tunnel SSH connections (keyed by rule ID)
 	standaloneMu    sync.Mutex
 	standaloneConns map[string]*mewossh.DialResult
 
 	// Thread-safe view snapshot for background monitor & RPC goroutines
-	viewSnapMu       sync.RWMutex
-	snapActiveSessID string
-	snapActiveTab    int
-	snapToolTab      int
-	snapMonitorOn    bool
-	snapTermConfig   termweb.TermConfigEvent
+	viewSnapMu           sync.RWMutex
+	snapActiveSessID     string
+	snapActiveTab        int
+	snapToolTab          int
+	snapMonitorOn        bool
+	snapTermConfig       termweb.TermConfigEvent
+	snapBroadcastOn      bool
+	snapBroadcastTargets []*Session
 
 	// Serialized preference writer
-	prefsSaveMu   sync.Mutex
-	prefsSaveSeq  uint64
+	prefsSaveMu  sync.Mutex
+	prefsWriteMu sync.Mutex
+	prefsSaveSeq uint64
+	prefsPending MobilePrefs
 
 	// Blocking modal prompt FIFO queues with persistent sheet open flags
 	hostKeyQueue      []*PendingHostKeyPrompt
@@ -542,6 +691,9 @@ type Controller struct {
 	syncRefreshTimeout time.Duration
 	openAuthURL        func(string) error
 	openInAppCaptcha   func(geetest.Options, func(geetest.Result)) (*geetest.Session, error)
+	readClipboard      func() string
+	writeClipboard     func(string)
+	lookupIPPurityFn   func(context.Context, string, bool) core.NetworkRouteInfo
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -568,18 +720,26 @@ func NewController(ctx context.Context, dataDir string, termReg *termweb.Registr
 	}
 
 	appCtx, cancel := context.WithCancel(context.Background())
+	prefs := loadMobilePrefs(ctx, st)
 	c := &Controller{
-		DataDir:         dataDir,
-		Store:           st,
-		Vault:           vault.New(),
-		TermReg:         termReg,
-		Tunnels:         tunnel.NewManager(),
-		Bio:             nativeBiometricProvider{},
-		SystemDark:      true,
-		Prefs:           loadMobilePrefs(ctx, st),
-		standaloneConns: make(map[string]*mewossh.DialResult),
-		ctx:             appCtx,
-		cancel:          cancel,
+		DataDir:           dataDir,
+		Store:             st,
+		Vault:             vault.New(),
+		TermReg:           termReg,
+		Tunnels:           tunnel.NewManager(),
+		Bio:               nativeBiometricProvider{},
+		UpdateClient:      mobileupdate.NewClient(),
+		APKInstaller:      mobileupdate.NativeAPKInstaller{},
+		updateCacheDir:    resolveUpdateCacheDir(dataDir),
+		SystemDark:        true,
+		Prefs:             prefs,
+		CustomAccentInput: prefs.CustomAccentHex,
+		standaloneConns:   make(map[string]*mewossh.DialResult),
+		BroadcastTargets:  make(map[string]bool),
+		TermCmdHistIdx:    -1,
+		HistoryExpanded:   true,
+		ctx:               appCtx,
+		cancel:            cancel,
 	}
 
 	if err := c.initVault(ctx); err != nil {
@@ -590,7 +750,12 @@ func NewController(ctx context.Context, dataDir string, termReg *termweb.Registr
 
 	c.ReloadAllFromDB(ctx)
 	c.LoadSyncState(ctx)
+	c.loadUpdateState(ctx)
+	c.loadSFTPPlaces(ctx)
 	c.publishViewSnapshot()
+	if !c.IsLockScreenVisible() {
+		c.reconcileAutoSyncWatcher()
+	}
 	return c, nil
 }
 
@@ -673,6 +838,7 @@ func (c *Controller) RetryDeviceUnlockAsync() {
 			c.VaultState.UnlockError = ""
 			c.LoadSyncState(c.ctx)
 			c.RefreshSyncStatusAsync()
+			c.onVaultUnlocked()
 			c.Notify("设备保险箱已解锁", false)
 		})
 	}()
@@ -719,6 +885,7 @@ func (c *Controller) ResetBrokenDeviceVaultAsync() {
 			c.VaultState.UnlockError = ""
 			c.ReloadAllFromDB(c.ctx)
 			c.LoadSyncState(c.ctx)
+			c.onVaultUnlocked()
 			c.Notify("已重置本地设备保险箱", false)
 		})
 	}()
@@ -796,9 +963,45 @@ func (c *Controller) Invalidate() {
 	}
 }
 
+// SwitchTab changes the active bottom navigation tab and computes directional slide polarity.
+func (c *Controller) SwitchTab(tab int) {
+	if tab == c.ActiveTab {
+		return
+	}
+	if tab > c.ActiveTab {
+		c.tabSlideDir = 1
+	} else {
+		c.tabSlideDir = -1
+	}
+	c.prevActiveTab = c.ActiveTab
+	c.ActiveTab = tab
+	c.publishViewSnapshot()
+}
+
+// SwitchToolTab changes the active tool sub-tab and computes directional slide polarity.
+func (c *Controller) SwitchToolTab(sub int) {
+	if sub == c.ActiveToolTab {
+		return
+	}
+	if sub > c.ActiveToolTab {
+		c.toolSlideDir = 1
+	} else {
+		c.toolSlideDir = -1
+	}
+	c.prevToolTab = c.ActiveToolTab
+	c.ActiveToolTab = sub
+	c.publishViewSnapshot()
+}
+
 // SetSystemDark updates the OS dark-mode flag and syncs active xterm.js themes.
 func (c *Controller) SetSystemDark(dark bool) {
+	prevDark := c.EffectiveDark()
+	prevPalette := c.ActivePalette()
 	c.SystemDark = dark
+	nextDark := c.EffectiveDark()
+	if prevDark != nextDark {
+		c.ThemeWipe.Trigger(prevPalette, nextDark, false)
+	}
 	c.publishViewSnapshot()
 	c.syncTerminalTheme()
 	c.SyncSystemBars()
@@ -815,7 +1018,11 @@ func (c *Controller) EffectiveDark() bool {
 
 // ActivePalette returns the current theme palette matching desktop MewoSSH.
 func (c *Controller) ActivePalette() theme.Palette {
-	return theme.WorkspacePalette(c.EffectiveDark(), c.Prefs.ColorScheme)
+	p := theme.WorkspacePalette(c.EffectiveDark(), c.Prefs.ColorScheme)
+	if col, ok := parseHexColor(c.Prefs.CustomAccentHex); ok {
+		p = p.WithCustomAccent(col)
+	}
+	return p
 }
 
 // BackgroundHex returns the hex background color for window chrome initialization.
@@ -827,30 +1034,61 @@ func (c *Controller) BackgroundHex() string {
 func (c *Controller) SavePrefs() {
 	c.Prefs.normalize()
 	c.publishViewSnapshot()
-	prefs := c.Prefs
-	go func() {
-		c.prefsSaveMu.Lock()
-		defer c.prefsSaveMu.Unlock()
+
+	c.prefsSaveMu.Lock()
+	c.prefsSaveSeq++
+	seq := c.prefsSaveSeq
+	c.prefsPending = c.Prefs
+	c.prefsSaveMu.Unlock()
+
+	go func(targetSeq uint64) {
+		c.prefsWriteMu.Lock()
+		defer c.prefsWriteMu.Unlock()
 		if c.closed.Load() {
 			return
 		}
-		c.prefsSaveSeq++
-		_ = saveMobilePrefs(c.ctx, c.Store, prefs)
-	}()
+		c.prefsSaveMu.Lock()
+		if targetSeq != c.prefsSaveSeq {
+			c.prefsSaveMu.Unlock()
+			return
+		}
+		latest := c.prefsPending
+		c.prefsSaveMu.Unlock()
+		_ = saveMobilePrefs(c.ctx, c.Store, latest)
+	}(seq)
 	c.syncTerminalTheme()
 	c.SyncSystemBars()
 	c.Invalidate()
 }
 
 func (c *Controller) publishViewSnapshot() {
-	cfg := TerminalConfigForPalette(c.ActivePalette(), c.Prefs.TerminalFontSize)
+	cfg := TerminalConfigForPrefs(c.ActivePalette(), c.Prefs)
+	var bcTargets []*Session
+	if c.BroadcastEnabled && len(c.BroadcastTargets) > 0 {
+		for _, s := range c.Sessions {
+			if s.State == SessionConnected && c.BroadcastTargets[s.ID] {
+				bcTargets = append(bcTargets, s)
+			}
+		}
+	}
 	c.viewSnapMu.Lock()
 	c.snapActiveSessID = c.ActiveSessionID
 	c.snapActiveTab = c.ActiveTab
 	c.snapToolTab = c.ActiveToolTab
 	c.snapMonitorOn = c.Prefs.MonitorEnabled
 	c.snapTermConfig = cfg
+	c.snapBroadcastOn = c.BroadcastEnabled && len(bcTargets) > 0
+	c.snapBroadcastTargets = bcTargets
 	c.viewSnapMu.Unlock()
+}
+
+func (c *Controller) readBroadcastTargets() []*Session {
+	c.viewSnapMu.RLock()
+	defer c.viewSnapMu.RUnlock()
+	if !c.snapBroadcastOn || len(c.snapBroadcastTargets) == 0 {
+		return nil
+	}
+	return append([]*Session(nil), c.snapBroadcastTargets...)
 }
 
 func (c *Controller) readViewSnapshot() (activeSessID string, tab, toolTab int, monitorOn bool) {
@@ -880,8 +1118,11 @@ func (c *Controller) snapshotDialAssets() dialAssetsSnapshot {
 }
 
 func (c *Controller) syncTerminalTheme() {
-	p := c.ActivePalette()
-	bg := hexColor(p.Island)
+	cfg := TerminalConfigForPrefs(c.ActivePalette(), c.Prefs)
+	bg := cfg.Theme.Background
+	if bg == "" {
+		bg = hexColor(TerminalViewportColor(c.ActivePalette(), c.Prefs))
+	}
 	for _, s := range c.Sessions {
 		if s.WebView != nil && !s.WebView.IsDestroyed() {
 			_ = s.WebView.SetBackgroundColor(bg)
@@ -890,12 +1131,14 @@ func (c *Controller) syncTerminalTheme() {
 	if c.TermReg == nil {
 		return
 	}
-	c.TermReg.BroadcastConfig(TerminalConfigForPalette(p, c.Prefs.TerminalFontSize))
+	c.TermReg.BroadcastConfig(cfg)
 }
 
 func (c *Controller) clearSensitiveUIState() {
+	c.cancelHostFormTest()
 	c.HostForm.PasswordInput = ""
 	c.HostForm.TOTPSeedInput = ""
+	c.MultiImport.PasteText = ""
 	c.KeyForm.RawPrivate = ""
 	c.KeyForm.Passphrase = ""
 	c.ProxyForm.Password = ""
@@ -1027,25 +1270,51 @@ func (c *Controller) IsLockScreenVisible() bool {
 	return c.VaultState.Locked || c.VaultState.BioGateLocked
 }
 
-// OnAppSuspend marks activity time when Android moves the app to background.
+// OnAppSuspend marks activity time when Android moves the app to background
+// and pauses foreground auto-sync watchers without blocking the UI thread.
 func (c *Controller) OnAppSuspend() {
+	c.appSuspended = true
+	c.stopAutoSyncWatcher(false)
 	c.Vault.TouchActivity()
 }
 
-// OnAppResume enforces idle master-password lock or biometric foreground gate.
+// OnAppResume enforces idle master-password lock or biometric foreground gate,
+// resumes pending APK installs after permission grant, restores foreground
+// auto-sync watchers, and runs periodic update checks.
 func (c *Controller) OnAppResume(elapsed time.Duration) {
+	c.appSuspended = false
 	if c.Vault.Mode() == vault.ModeMasterPassword && c.Prefs.IdleLockMinutes > 0 {
 		if elapsed >= time.Duration(c.Prefs.IdleLockMinutes)*time.Minute ||
 			c.Vault.CheckIdleTimeout(time.Duration(c.Prefs.IdleLockMinutes)*time.Minute) {
 			c.Vault.Lock()
 			c.VaultState.Locked = true
 			c.syncVaultLocked()
+			c.onVaultLockedUpdate()
 			c.clearSensitiveUIState()
 		}
 	} else if c.Prefs.RequireBioOnStart && c.VaultState.BioAvailable && elapsed >= 30*time.Second {
 		c.VaultState.BioGateLocked = true
 		c.syncVaultLocked()
+		c.onVaultLockedUpdate()
 		c.clearSensitiveUIState()
+	}
+	if !c.IsLockScreenVisible() {
+		c.reconcileAutoSyncWatcher()
+		if c.UpdateState.Phase == UpdateNeedPermission {
+			c.resumePendingInstallPermissionAsync()
+		}
+		if elapsed >= time.Hour && c.Prefs.AutoCheckUpdates {
+			c.AutoCheckUpdatesAsync()
+		}
+	}
+	c.Invalidate()
+}
+
+// OnAppActivate handles Android window focus return, resuming pending APK
+// installation if the user just returned from unknown-sources settings.
+func (c *Controller) OnAppActivate() {
+	if !c.IsLockScreenVisible() && c.UpdateState.Phase == UpdateNeedPermission {
+		c.resumePendingInstallPermissionAsync()
 	}
 	c.Invalidate()
 }
@@ -1054,8 +1323,18 @@ func (c *Controller) OnAppResume(elapsed time.Duration) {
 func (c *Controller) Close() {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
+		if c.hostTestCancel != nil {
+			c.hostTestCancel()
+			c.hostTestCancel = nil
+		}
+		c.StopRemoteSearch()
+		c.CloseTailViewer()
+		c.StopIPPurityLookup()
+		c.cancelSyncDevices()
+		c.cancelUpdateOp()
 		c.cancel()
 		c.syncVaultLocked()
+		c.stopAutoSyncWatcher(true)
 		c.clearSensitiveUIState()
 		for _, s := range c.Sessions {
 			c.cleanupSessionResources(s)

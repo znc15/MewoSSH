@@ -69,10 +69,14 @@ func main() {
 			return
 		}
 
+		ctrl.SetAppVersion(appVersion)
+
 		refreshTheme := func() {
 			ctrl.SetSystemDark(mygo.Theme.IsDark())
 		}
 		refreshTheme()
+		ctrl.ThemeWipe = mobileapp.MobileThemeWipeState{}
+		ctrl.Splash.Start(false)
 		stopTheme := mygo.Theme.OnUpdated(refreshTheme)
 
 		win := mygo.NewWindow(mygo.WindowOptions{
@@ -83,6 +87,7 @@ func main() {
 		ctrl.AttachWindow(win)
 		ctrl.CheckBiometricAvailabilityAsync()
 		ctrl.RefreshSyncStatusAsync()
+		ctrl.AutoCheckUpdatesAsync()
 
 		var suspendedAt time.Time
 		stopSuspend := mygo.Power.OnSuspend(func() {
@@ -98,7 +103,7 @@ func main() {
 			ctrl.OnAppResume(elapsed)
 		})
 		stopActivate := mygo.App.OnActivate(func(_ bool) {
-			ctrl.Invalidate()
+			ctrl.OnAppActivate()
 		})
 		stopOpenURL := mygo.App.OnOpenURL(func(u string) {
 			ctrl.HandleDeepLinkURL(u)

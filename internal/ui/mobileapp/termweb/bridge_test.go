@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"io/fs"
+	"mime"
+	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -14,7 +18,16 @@ import (
 
 func TestEmbeddedFSContainsBundle(t *testing.T) {
 	sub := FS()
-	for _, name := range []string{"index.html", "term.js", "term.css"} {
+	expected := []string{
+		"index.html",
+		"term.js",
+		"term.css",
+		"fonts/JetBrainsMonoNerdFontMono-Regular.ttf",
+		"fonts/JetBrainsMono-Regular.ttf",
+		"fonts/HarmonyOS_Sans_SC_Regular.ttf",
+		"fonts/HarmonyOS_Sans_SC_Bold.ttf",
+	}
+	for _, name := range expected {
 		data, err := fs.ReadFile(sub, name)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
@@ -22,6 +35,75 @@ func TestEmbeddedFSContainsBundle(t *testing.T) {
 		if len(data) == 0 {
 			t.Fatalf("%s is empty", name)
 		}
+	}
+	if err := fstest.TestFS(sub, expected...); err != nil {
+		t.Fatalf("fstest.TestFS(termweb.FS()): %v", err)
+	}
+	if typ := mime.TypeByExtension(".ttf"); !strings.HasPrefix(typ, "font/ttf") {
+		t.Fatalf("mime.TypeByExtension(.ttf) = %q, want font/ttf", typ)
+	}
+
+	cssBytes, err := fs.ReadFile(sub, "term.css")
+	if err != nil {
+		t.Fatalf("read term.css: %v", err)
+	}
+	cssText := string(cssBytes)
+	if !strings.Contains(cssText, "position: fixed") && !strings.Contains(cssText, "position:fixed") {
+		t.Fatalf("term.css missing fixed-inset #term-root positioning")
+	}
+	if !strings.Contains(cssText, "background: transparent") && !strings.Contains(cssText, "background:transparent") {
+		t.Fatalf("term.css missing transparent html/body initial background")
+	}
+
+	jsBytes, err := fs.ReadFile(sub, "term.js")
+	if err != nil {
+		t.Fatalf("read term.js: %v", err)
+	}
+	jsText := string(jsBytes)
+	for _, needle := range []string{"_charSizeService", "handleDevicePixelRatioChange", "loadingdone"} {
+		if !strings.Contains(jsText, needle) {
+			t.Fatalf("term.js missing %q for WebView font metric re-measurement", needle)
+		}
+	}
+}
+
+func TestTermConfigEventMarshalsZeroAndFalse(t *testing.T) {
+	ls := 0.0
+	px, py := 0, 0
+	blink := false
+	ev := TermConfigEvent{
+		SID:           "s1",
+		FontFamily:    `"JetBrainsMono Nerd Font Mono", "HarmonyOS Sans", monospace`,
+		FontSize:      13,
+		LineHeight:    1.05,
+		LetterSpacing: &ls,
+		PaddingX:      &px,
+		PaddingY:      &py,
+		CursorStyle:   "bar",
+		CursorBlink:   &blink,
+		Scrollback:    5000,
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal TermConfigEvent: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal TermConfigEvent: %v", err)
+	}
+	for _, field := range []string{"letterSpacing", "paddingX", "paddingY", "cursorBlink"} {
+		if _, ok := decoded[field]; !ok {
+			t.Fatalf("expected %q to be present in JSON %s", field, string(raw))
+		}
+	}
+	if decoded["letterSpacing"] != float64(0) {
+		t.Fatalf("letterSpacing = %#v, want 0", decoded["letterSpacing"])
+	}
+	if decoded["paddingX"] != float64(0) || decoded["paddingY"] != float64(0) {
+		t.Fatalf("padding = (%#v, %#v), want (0, 0)", decoded["paddingX"], decoded["paddingY"])
+	}
+	if decoded["cursorBlink"] != false {
+		t.Fatalf("cursorBlink = %#v, want false", decoded["cursorBlink"])
 	}
 }
 
@@ -181,4 +263,39 @@ func TestMobileTermBridgeCloseNoResurrectionAndSecurityGuards(t *testing.T) {
 		t.Fatalf("closed bridge must not emit output, got %d", emitted)
 	}
 	mu.Unlock()
+}
+
+func TestMobileTermSearchResultsRPC(t *testing.T) {
+	reg := NewRegistry()
+	mt := reg.RPC()
+
+	type res struct {
+		idx int
+		cnt int
+	}
+	var (
+		mu   sync.Mutex
+		got  []res
+	)
+	reg.Register("s-search", SessionHooks{
+		OnSearchResults: func(index, count int) {
+			mu.Lock()
+			got = append(got, res{idx: index, cnt: count})
+			mu.Unlock()
+		},
+	})
+	defer reg.Unregister("s-search")
+
+	mt.SearchResults(context.Background(), "s-search", 1, 14)
+	mt.SearchResults(context.Background(), "s-search", -1, 0)
+	mt.SearchResults(context.Background(), "s-search", -5, -3)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("expected 3 search result events, got %d", len(got))
+	}
+	if got[0] != (res{1, 14}) || got[1] != (res{-1, 0}) || got[2] != (res{-1, 0}) {
+		t.Fatalf("unexpected search results: %+v", got)
+	}
 }

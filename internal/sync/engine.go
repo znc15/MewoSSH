@@ -523,6 +523,12 @@ func (e *Engine) SyncOnce(ctx context.Context) error {
 	return err
 }
 
+// SyncDelta performs a delta-only sync without creating a snapshot and returns
+// the resulting revision and record counts.
+func (e *Engine) SyncDelta(ctx context.Context) (SyncResult, error) {
+	return e.sync(ctx, false, "")
+}
+
 func (e *Engine) SyncWithSnapshot(ctx context.Context, label string) (SyncResult, error) {
 	return e.sync(ctx, true, label)
 }

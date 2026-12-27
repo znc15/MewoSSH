@@ -79,3 +79,7 @@ func biometricKindLabel(k biometrics.Kind) string {
 		return "不可用"
 	}
 }
+
+func (c *Controller) biometricKindText(k biometrics.Kind) string {
+	return c.tr(biometricKindLabel(k))
+}

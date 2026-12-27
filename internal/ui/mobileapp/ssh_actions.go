@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +18,23 @@ import (
 
 	"github.com/egoist/mygo"
 )
+
+// mobileReconnectDelays matches desktop session_recovery.go exponential backoff (5 attempts).
+var mobileReconnectDelays = []time.Duration{
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	16 * time.Second,
+	30 * time.Second,
+}
+
+func isTransientDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr *net.OpError
+	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
 
 // ConnectQuick parses a quick-connect string (e.g. "root@10.0.0.1:2222") and opens a session.
 func (c *Controller) ConnectQuick(raw string) error {
@@ -34,13 +52,40 @@ func (c *Controller) ConnectQuick(raw string) error {
 	return nil
 }
 
-// ConnectHost creates a new mobile SSH session tab and starts dialing asynchronously.
+// ConnectHost activates an existing connecting/connected session for conn.ID if one exists;
+// otherwise it creates a new mobile SSH session and starts dialing asynchronously.
 func (c *Controller) ConnectHost(conn core.Connection) *Session {
 	if c.Vault.IsLocked() {
 		c.VaultState.Locked = true
-		c.Notify("请先解锁凭据保险箱", true)
+		c.Notify(c.tr("请先解锁凭据保险箱"), true)
 		return nil
 	}
+	if conn.ID != "" {
+		for _, existing := range c.Sessions {
+			if existing.ConnCfg.ID == conn.ID && (existing.State == SessionConnecting || existing.State == SessionConnected) {
+				c.ActiveSessionID = existing.ID
+				c.SwitchTab(TabTerminal)
+				c.syncStickyModifiers(existing)
+				c.Invalidate()
+				return existing
+			}
+		}
+	}
+	return c.openNewHostSession(conn)
+}
+
+// ConnectHostNewSession explicitly opens a fresh SSH session for conn even if
+// another session for the same host is already connecting or connected.
+func (c *Controller) ConnectHostNewSession(conn core.Connection) *Session {
+	if c.Vault.IsLocked() {
+		c.VaultState.Locked = true
+		c.Notify(c.tr("请先解锁凭据保险箱"), true)
+		return nil
+	}
+	return c.openNewHostSession(conn)
+}
+
+func (c *Controller) openNewHostSession(conn core.Connection) *Session {
 	sid := storage.NewID("msess")
 	title := strings.TrimSpace(conn.Name)
 	if title == "" {
@@ -51,14 +96,15 @@ func (c *Controller) ConnectHost(conn core.Connection) *Session {
 		Title:           title,
 		ConnCfg:         conn,
 		State:           SessionConnecting,
-		StepText:        "正在解析连接链…",
+		ConnectProgress: 0.25,
+		StepText:        c.tr("正在建立 SSH 连接…"),
+		SearchIndex:     -1,
 		StopBgCh:        make(chan struct{}),
 		metricRefreshCh: make(chan struct{}, 1),
 	}
 	c.Sessions = append(c.Sessions, sess)
 	c.ActiveSessionID = sid
-	c.ActiveTab = TabTerminal
-	c.publishViewSnapshot()
+	c.SwitchTab(TabTerminal)
 	c.attachTerminalBridge(sess)
 	c.startDialSession(sess)
 	c.Invalidate()
@@ -71,8 +117,19 @@ func (c *Controller) attachTerminalBridge(sess *Session) {
 	}
 	sb := c.TermReg.Register(sess.ID, termweb.SessionHooks{
 		OnInput: func(data []byte) {
+			if len(data) == 0 {
+				return
+			}
 			if pty := sess.currentPTY(); pty != nil {
 				_, _ = pty.Write(data)
+			}
+			for _, target := range c.readBroadcastTargets() {
+				if target == sess {
+					continue
+				}
+				if pty := target.currentPTY(); pty != nil {
+					_, _ = pty.Write(data)
+				}
 			}
 		},
 		OnResize: func(cols, rows int) {
@@ -117,11 +174,20 @@ func (c *Controller) attachTerminalBridge(sess *Session) {
 		},
 		OnCopy: func(text string) {
 			if text == "" {
-				c.PostUI(func() { c.Notify("未选中任何终端文本", false) })
+				c.PostUI(func() { c.Notify(c.tr("未选中任何终端文本"), false) })
 				return
 			}
 			mygo.Clipboard.WriteText(text)
-			c.PostUI(func() { c.Notify("已复制选中文本", false) })
+			c.PostUI(func() { c.Notify(c.tr("已复制选中文本"), false) })
+		},
+		OnSearchResults: func(index, count int) {
+			c.PostUI(func() {
+				if c.SessionByID(sess.ID) == nil {
+					return
+				}
+				sess.SearchIndex = index
+				sess.SearchCount = count
+			})
 		},
 		InitialConfig: func() termweb.TermConfigEvent {
 			return c.readTermConfigSnapshot()
@@ -129,13 +195,18 @@ func (c *Controller) attachTerminalBridge(sess *Session) {
 	})
 	sess.Bridge = sb
 	if c.Win != nil && !c.Win.IsDestroyed() && sess.WebView == nil {
+		cfg := TerminalConfigForPrefs(c.ActivePalette(), c.Prefs)
+		bg := cfg.Theme.Background
+		if bg == "" {
+			bg = hexColor(TerminalViewportColor(c.ActivePalette(), c.Prefs))
+		}
 		wv, err := c.Win.NewWebView(mygo.WebViewOptions{
 			URL:             "/?sid=" + sess.ID,
-			BackgroundColor: hexColor(c.ActivePalette().Island),
+			BackgroundColor: bg,
 		})
 		if err != nil {
 			sess.WebViewError = vault.SanitizeLogText(err.Error())
-			c.Notify("终端 WebView 初始化失败："+sess.WebViewError, true)
+			c.Notify(c.tr("终端 WebView 初始化失败：")+sess.WebViewError, true)
 			return
 		}
 		wv.Page().OnWillNavigate(func(ev *mygo.NavigateEvent) {
@@ -158,6 +229,9 @@ func (c *Controller) startDialSession(sess *Session) {
 		sess.ReconnectTimer.Stop()
 		sess.ReconnectTimer = nil
 	}
+	sess.ReconnectAt = time.Time{}
+	sess.ConnectCancelled = false
+	sess.AutoReconnectStopped = false
 	sess.resetStopBg()
 	sess.dialGen++
 	gen := sess.dialGen
@@ -165,8 +239,9 @@ func (c *Controller) startDialSession(sess *Session) {
 	dialCtx, cancel := context.WithCancel(c.ctx)
 	sess.CancelDial = cancel
 	sess.State = SessionConnecting
+	sess.ConnectProgress = 0.25
 	sess.ErrorMsg = ""
-	sess.StepText = "正在建立 SSH 连接…"
+	sess.StepText = c.tr("正在建立 SSH 连接…")
 
 	connCopy := sess.ConnCfg
 	assetsSnap := c.snapshotDialAssets()
@@ -186,16 +261,16 @@ func (c *Controller) startDialSession(sess *Session) {
 			c.PostUI(func() { c.ReloadAllFromDB(c.ctx) })
 		}
 
-		c.PostUI(func() {
-			if sess.dialGen != gen {
-				return
-			}
-			if len(chain) > 1 {
-				sess.StepText = fmt.Sprintf("正在穿越 %d 级跳板链握手…", len(chain))
-			} else {
-				sess.StepText = "正在验证主机指纹与身份认证…"
-			}
-		})
+		if len(chain) > 1 {
+			jumpCount := len(chain) - 1
+			c.PostUI(func() {
+				if c.SessionByID(sess.ID) == nil || sess.dialGen != gen || sess.State != SessionConnecting {
+					return
+				}
+				sess.ConnectProgress = 0.45
+				sess.StepText = c.trf("正在通过 %d 级 SSH 跳板…", jumpCount)
+			})
+		}
 
 		dialRes, err := mewossh.DialChain(dialCtx, chain, verifier, func(host, q string, echo bool) (string, error) {
 			return c.askInteractiveAuth(dialCtx, host, q, echo, connCopy.ID)
@@ -204,6 +279,14 @@ func (c *Controller) startDialSession(sess *Session) {
 			c.finishDialFailure(sess, gen, err)
 			return
 		}
+
+		c.PostUI(func() {
+			if c.SessionByID(sess.ID) == nil || sess.dialGen != gen || sess.State != SessionConnecting {
+				return
+			}
+			sess.ConnectProgress = 0.82
+			sess.StepText = c.tr("认证通过，正在初始化终端…")
+		})
 
 		cols, rows := 80, 24
 		if sess.Bridge != nil {
@@ -223,18 +306,23 @@ func (c *Controller) startDialSession(sess *Session) {
 		}
 
 		c.PostUI(func() {
-			if c.closed.Load() || c.SessionByID(sess.ID) == nil || sess.dialGen != gen || dialCtx.Err() != nil {
+			if c.closed.Load() || c.SessionByID(sess.ID) == nil || sess.dialGen != gen || sess.ConnectCancelled {
 				_ = ptyConn.Close()
 				_ = dialRes.CloseAll()
 				return
 			}
 			sess.setTransport(dialRes, ptyConn)
 			sess.State = SessionConnected
+			sess.ConnectProgress = 1.0
+			sess.ConnectCancelled = false
+			sess.AutoReconnectStopped = false
 			sess.Retries = 0
+			sess.ReconnectAt = time.Time{}
 			sess.StepText = ""
 			sess.ErrorMsg = ""
 			sess.RTTText = fmt.Sprintf("%d ms", max(1, dialRes.HandshakeRTT.Milliseconds()))
 			c.publishViewSnapshot()
+			c.Notify(c.trf("已连接 %s (%s)", c.MaskText(sess.Title, sess.ConnCfg.Username), sess.RTTText), false)
 			if sess.Bridge != nil {
 				sess.Bridge.SendCommand(termweb.TermCommandEvent{Op: "fit"})
 			}
@@ -250,16 +338,93 @@ func (c *Controller) finishDialFailure(sess *Session, gen uint64, err error) {
 	if errors.Is(err, context.Canceled) {
 		return
 	}
+	transient := isTransientDialError(err)
 	clean := vault.SanitizeLogText(err.Error())
 	c.PostUI(func() {
-		if c.SessionByID(sess.ID) == nil || sess.dialGen != gen {
+		if c.SessionByID(sess.ID) == nil || sess.dialGen != gen || sess.ConnectCancelled {
 			return
 		}
 		sess.State = SessionDisconnected
+		sess.ConnectProgress = 0
 		sess.ErrorMsg = clean
 		sess.StepText = ""
-		c.Notify("连接失败："+c.MaskText(clean, sess.ConnCfg.Username), true)
+		c.Notify(c.tr("连接失败：")+c.MaskText(clean, sess.ConnCfg.Username), true)
+		if transient && c.Prefs.AutoReconnect && !sess.ConnectCancelled && !sess.AutoReconnectStopped {
+			c.scheduleAutoReconnect(sess, gen)
+		}
 	})
+}
+
+func (c *Controller) scheduleAutoReconnect(sess *Session, gen uint64) {
+	if sess == nil || !c.Prefs.AutoReconnect || sess.ConnectCancelled || sess.AutoReconnectStopped ||
+		sess.Retries >= len(mobileReconnectDelays) || c.Vault.IsLocked() || c.closed.Load() {
+		return
+	}
+	if sess.ReconnectTimer != nil {
+		sess.ReconnectTimer.Stop()
+		sess.ReconnectTimer = nil
+	}
+	delay := mobileReconnectDelays[sess.Retries]
+	sess.Retries++
+	deadline := time.Now().Add(delay)
+	sess.ReconnectAt = deadline
+	sec := max(1, int((delay+time.Second-1)/time.Second))
+	sess.StepText = c.trf("将在 %d 秒后自动重连 (%d/%d)", sec, sess.Retries, len(mobileReconnectDelays))
+	sess.ReconnectTimer = time.AfterFunc(delay, func() {
+		c.PostUI(func() {
+			if c.closed.Load() || c.SessionByID(sess.ID) == nil || sess.dialGen != gen ||
+				sess.State != SessionDisconnected || sess.ConnectCancelled || sess.AutoReconnectStopped ||
+				!sess.ReconnectAt.Equal(deadline) || !c.Prefs.AutoReconnect || c.Vault.IsLocked() {
+				return
+			}
+			sess.ReconnectTimer = nil
+			sess.ReconnectAt = time.Time{}
+			c.startDialSession(sess)
+		})
+	})
+}
+
+// CancelDialSession aborts an in-progress dial and keeps the session open in a
+// canceled disconnected card so the user can retry or edit host settings.
+func (c *Controller) CancelDialSession(sess *Session) {
+	if sess == nil {
+		return
+	}
+	sess.dialGen++
+	if sess.CancelDial != nil {
+		sess.CancelDial()
+		sess.CancelDial = nil
+	}
+	if sess.ReconnectTimer != nil {
+		sess.ReconnectTimer.Stop()
+		sess.ReconnectTimer = nil
+	}
+	sess.ReconnectAt = time.Time{}
+	sess.AutoReconnectStopped = true
+	sess.ConnectCancelled = true
+	sess.ConnectProgress = 0
+	sess.State = SessionDisconnected
+	sess.StepText = ""
+	sess.ErrorMsg = ""
+	c.publishViewSnapshot()
+	c.Notify(c.tr("已取消连接"), false)
+	c.Invalidate()
+}
+
+// StopAutoReconnect cancels any pending auto-reconnect timer on sess.
+func (c *Controller) StopAutoReconnect(sess *Session) {
+	if sess == nil {
+		return
+	}
+	if sess.ReconnectTimer != nil {
+		sess.ReconnectTimer.Stop()
+		sess.ReconnectTimer = nil
+	}
+	sess.ReconnectAt = time.Time{}
+	sess.AutoReconnectStopped = true
+	sess.StepText = ""
+	c.Notify(c.tr("已停止自动重连"), false)
+	c.Invalidate()
 }
 
 func (c *Controller) pumpSessionPTY(sess *Session, gen uint64, ptyConn *mewossh.PTYConn, dialRes *mewossh.DialResult) {
@@ -292,24 +457,24 @@ func (c *Controller) pumpSessionPTY(sess *Session, gen uint64, ptyConn *mewossh.
 			_ = sess.SFTPSvc.Close()
 			sess.SFTPSvc = nil
 		}
+		if c.RemoteSearch.SessionID == sess.ID {
+			c.StopRemoteSearch()
+		}
+		if c.TailViewer.SessionID == sess.ID {
+			c.CloseTailViewer()
+		}
+		if c.IPPurity.SessionID == sess.ID {
+			c.StopIPPurityLookup()
+		}
 		_ = ptyConn.Close()
 		_ = dialRes.CloseAll()
 		sess.setTransport(nil, nil)
 		sess.State = SessionDisconnected
+		sess.ConnectProgress = 0
 		sess.RTTText = ""
+		c.publishViewSnapshot()
 
-		if c.Prefs.AutoReconnect && sess.Retries < 3 {
-			sess.Retries++
-			delay := time.Duration(3<<uint(sess.Retries-1)) * time.Second
-			sess.StepText = fmt.Sprintf("%d 秒后自动重连 (%d/3)…", int(delay.Seconds()), sess.Retries)
-			sess.ReconnectTimer = time.AfterFunc(delay, func() {
-				c.PostUI(func() {
-					if !c.closed.Load() && c.SessionByID(sess.ID) != nil && sess.dialGen == gen && sess.State == SessionDisconnected {
-						c.startDialSession(sess)
-					}
-				})
-			})
-		}
+		c.scheduleAutoReconnect(sess, gen)
 	})
 }
 
@@ -319,6 +484,9 @@ func (c *Controller) ReconnectSession(sess *Session) {
 		return
 	}
 	sess.Retries = 0
+	sess.ConnectCancelled = false
+	sess.AutoReconnectStopped = false
+	sess.ReconnectAt = time.Time{}
 	if pty := sess.currentPTY(); pty != nil {
 		_ = pty.Close()
 	}
@@ -343,6 +511,10 @@ func (c *Controller) CloseSession(id string) {
 	}
 	sess := c.Sessions[idx]
 	c.Sessions = append(c.Sessions[:idx], c.Sessions[idx+1:]...)
+	delete(c.BroadcastTargets, id)
+	if c.SnippetRun.SelectedSessions != nil {
+		delete(c.SnippetRun.SelectedSessions, id)
+	}
 	c.cleanupSessionResources(sess)
 	if c.ActiveSessionID == id {
 		if len(c.Sessions) > 0 {
@@ -355,6 +527,17 @@ func (c *Controller) CloseSession(id string) {
 	if c.RemoteEditor.SessionID == id {
 		c.RemoteEditor = RemoteEditorState{}
 	}
+	if c.RemoteSearch.SessionID == id {
+		c.StopRemoteSearch()
+		c.RemoteSearch.Open = false
+	}
+	if c.TailViewer.SessionID == id {
+		c.CloseTailViewer()
+	}
+	if c.IPPurity.SessionID == id {
+		c.StopIPPurityLookup()
+	}
+	c.publishViewSnapshot()
 	c.Invalidate()
 }
 
@@ -393,16 +576,115 @@ func (c *Controller) cleanupSessionResources(sess *Session) {
 	}
 }
 
-// SendBytesToActive writes raw bytes (e.g. from mobile accessory keys) to the active PTY.
+func (c *Controller) connectedSessions() []*Session {
+	out := make([]*Session, 0, len(c.Sessions))
+	for _, s := range c.Sessions {
+		if s.State == SessionConnected && s.currentPTY() != nil {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (c *Controller) activeBroadcastTargets() []*Session {
+	if !c.BroadcastEnabled || len(c.BroadcastTargets) == 0 {
+		return nil
+	}
+	out := make([]*Session, 0, len(c.BroadcastTargets))
+	for _, s := range c.Sessions {
+		if s.State == SessionConnected && s.currentPTY() != nil && c.BroadcastTargets[s.ID] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (c *Controller) defaultInputTargets() []*Session {
+	if targets := c.activeBroadcastTargets(); len(targets) > 0 {
+		return targets
+	}
+	if sess := c.ActiveSession(); sess != nil && sess.currentPTY() != nil {
+		return []*Session{sess}
+	}
+	return nil
+}
+
+func (c *Controller) writeBytesToSessions(data []byte, targets []*Session) int {
+	if len(data) == 0 || len(targets) == 0 {
+		return 0
+	}
+	seen := make(map[string]bool, len(targets))
+	sent := 0
+	for _, s := range targets {
+		if s == nil || seen[s.ID] {
+			continue
+		}
+		seen[s.ID] = true
+		if pty := s.currentPTY(); pty != nil {
+			_, _ = pty.Write(data)
+			sent++
+		}
+	}
+	return sent
+}
+
+// SetBroadcastEnabled toggles multi-session broadcast mode. When enabling with no
+// targets chosen yet, all currently connected sessions are selected by default.
+func (c *Controller) SetBroadcastEnabled(on bool) {
+	if c.BroadcastTargets == nil {
+		c.BroadcastTargets = make(map[string]bool)
+	}
+	c.BroadcastEnabled = on
+	if on && len(c.activeBroadcastTargets()) == 0 {
+		for _, s := range c.connectedSessions() {
+			c.BroadcastTargets[s.ID] = true
+		}
+	}
+	c.publishViewSnapshot()
+	c.Invalidate()
+}
+
+// SetBroadcastTarget adds or removes one session from the broadcast target set.
+func (c *Controller) SetBroadcastTarget(sessionID string, selected bool) {
+	if c.BroadcastTargets == nil {
+		c.BroadcastTargets = make(map[string]bool)
+	}
+	if selected {
+		c.BroadcastTargets[sessionID] = true
+	} else {
+		delete(c.BroadcastTargets, sessionID)
+	}
+	c.publishViewSnapshot()
+	c.Invalidate()
+}
+
+// SelectAllBroadcastTargets selects all currently connected sessions for broadcast.
+func (c *Controller) SelectAllBroadcastTargets() {
+	if c.BroadcastTargets == nil {
+		c.BroadcastTargets = make(map[string]bool)
+	}
+	for _, s := range c.connectedSessions() {
+		c.BroadcastTargets[s.ID] = true
+	}
+	c.publishViewSnapshot()
+	c.Invalidate()
+}
+
+// ClearBroadcastTargets clears all broadcast selections.
+func (c *Controller) ClearBroadcastTargets() {
+	c.BroadcastTargets = make(map[string]bool)
+	c.publishViewSnapshot()
+	c.Invalidate()
+}
+
+// SendBytesToActive writes raw bytes (e.g. from mobile accessory keys) to the active PTY,
+// or fans out to all selected broadcast targets when broadcast mode is active.
 func (c *Controller) SendBytesToActive(data []byte) {
+	targets := c.defaultInputTargets()
+	if len(targets) == 0 || len(data) == 0 {
+		return
+	}
 	sess := c.ActiveSession()
-	if sess == nil || len(data) == 0 {
-		return
-	}
-	pty := sess.currentPTY()
-	if pty == nil {
-		return
-	}
 	out := data
 	if len(data) == 1 && (c.StickyCtrl || c.StickyAlt) {
 		b := data[0]
@@ -421,8 +703,8 @@ func (c *Controller) SendBytesToActive(data []byte) {
 		c.StickyAlt = false
 		c.syncStickyModifiers(sess)
 	}
-	_, _ = pty.Write(out)
-	if sess.WebView != nil && !sess.WebView.IsDestroyed() {
+	c.writeBytesToSessions(out, targets)
+	if sess != nil && sess.WebView != nil && !sess.WebView.IsDestroyed() {
 		sess.WebView.Focus()
 	}
 	if c.Prefs.HapticsEnabled {
@@ -467,24 +749,127 @@ func (c *Controller) syncStickyModifiers(sess *Session) {
 	})
 }
 
-// PasteClipboardToActive pastes text from Android clipboard into the active SSH terminal.
+func isMultilineText(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
+}
+
+func countPasteLines(s string) int {
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	trimmed := strings.TrimSuffix(norm, "\n")
+	if trimmed == "" {
+		return 1
+	}
+	return strings.Count(trimmed, "\n") + 1
+}
+
+// PasteClipboardToActive pastes text from Android clipboard into the active SSH terminal
+// (or selected broadcast targets). Multiline text triggers a safety confirmation sheet
+// when MultilinePasteConfirm is enabled.
 func (c *Controller) PasteClipboardToActive() {
-	sess := c.ActiveSession()
-	if sess == nil {
+	if len(c.defaultInputTargets()) == 0 {
 		return
 	}
-	pty := sess.currentPTY()
-	if pty == nil {
-		return
+	reader := c.readClipboard
+	if reader == nil {
+		reader = mygo.Clipboard.ReadText
 	}
 	go func() {
-		text := mygo.Clipboard.ReadText()
-		if text == "" {
-			c.PostUI(func() { c.Notify("剪贴板为空", false) })
-			return
-		}
-		_, _ = pty.Write([]byte(text))
+		text := reader()
+		c.PostUI(func() {
+			if text == "" {
+				c.Notify(c.tr("剪贴板为空"), false)
+				return
+			}
+			if c.Prefs.MultilinePasteConfirm && isMultilineText(text) {
+				c.PendingPaste = PendingPasteState{
+					Open:                 true,
+					Text:                 text,
+					LineCount:            countPasteLines(text),
+					StripTrailingNewline: true,
+				}
+				c.Invalidate()
+				return
+			}
+			c.writeBytesToSessions([]byte(text), c.defaultInputTargets())
+		})
 	}()
+}
+
+// ConfirmPendingPaste writes the confirmed multiline clipboard payload to target PTYs.
+func (c *Controller) ConfirmPendingPaste() {
+	if !c.PendingPaste.Open {
+		return
+	}
+	text := c.PendingPaste.Text
+	if c.PendingPaste.StripTrailingNewline {
+		text = strings.TrimRight(text, "\r\n")
+	}
+	c.PendingPaste = PendingPasteState{}
+	if text != "" {
+		c.writeBytesToSessions([]byte(text), c.defaultInputTargets())
+	}
+	c.Invalidate()
+}
+
+// CancelPendingPaste dismisses the multiline paste confirmation sheet without sending.
+func (c *Controller) CancelPendingPaste() {
+	c.PendingPaste = PendingPasteState{}
+	c.Invalidate()
+}
+
+// ExecuteQuickCommand sends TermCmdInput followed by carriage return to active/broadcast targets
+// and appends it to the bounded 30-entry command history.
+func (c *Controller) ExecuteQuickCommand() {
+	cmd := strings.TrimRight(c.TermCmdInput, "\r\n")
+	if strings.TrimSpace(cmd) == "" {
+		return
+	}
+	targets := c.defaultInputTargets()
+	if len(targets) == 0 {
+		c.Notify(c.tr("活跃 SSH 会话已断开"), true)
+		return
+	}
+	if len(c.TermCmdHistory) == 0 || c.TermCmdHistory[len(c.TermCmdHistory)-1] != cmd {
+		c.TermCmdHistory = append(c.TermCmdHistory, cmd)
+		if len(c.TermCmdHistory) > 30 {
+			c.TermCmdHistory = c.TermCmdHistory[len(c.TermCmdHistory)-30:]
+		}
+	}
+	c.TermCmdHistIdx = -1
+	c.TermCmdInput = ""
+	sent := c.writeBytesToSessions([]byte(cmd+"\r"), targets)
+	if sent > 1 {
+		c.Notify(c.trf("已发送到 %d 台主机", sent), false)
+	}
+	c.Invalidate()
+}
+
+// QuickCommandHistoryPrev recalls the previous command from TermCmdHistory.
+func (c *Controller) QuickCommandHistoryPrev() {
+	if len(c.TermCmdHistory) == 0 {
+		return
+	}
+	if c.TermCmdHistIdx < 0 || c.TermCmdHistIdx >= len(c.TermCmdHistory) {
+		c.TermCmdHistIdx = len(c.TermCmdHistory) - 1
+	} else if c.TermCmdHistIdx > 0 {
+		c.TermCmdHistIdx--
+	}
+	c.TermCmdInput = c.TermCmdHistory[c.TermCmdHistIdx]
+}
+
+// QuickCommandHistoryNext steps forward through TermCmdHistory toward a fresh prompt.
+func (c *Controller) QuickCommandHistoryNext() {
+	if len(c.TermCmdHistory) == 0 || c.TermCmdHistIdx < 0 {
+		return
+	}
+	if c.TermCmdHistIdx < len(c.TermCmdHistory)-1 {
+		c.TermCmdHistIdx++
+		c.TermCmdInput = c.TermCmdHistory[c.TermCmdHistIdx]
+	} else {
+		c.TermCmdHistIdx = -1
+		c.TermCmdInput = ""
+	}
 }
 
 // CopySelectionFromActive asks xterm.js to send the selected text back to native clipboard.
@@ -497,6 +882,10 @@ func (c *Controller) CopySelectionFromActive() {
 }
 
 func (c *Controller) resolveHopChain(ctx context.Context, snap dialAssetsSnapshot, target core.Connection, visited map[string]bool) ([]mewossh.ResolvedHop, error) {
+	return c.resolveHopChainWithDraft(ctx, snap, target, "", "", visited)
+}
+
+func (c *Controller) resolveHopChainWithDraft(ctx context.Context, snap dialAssetsSnapshot, target core.Connection, draftPass, draftTOTP string, visited map[string]bool) ([]mewossh.ResolvedHop, error) {
 	if target.ID != "" {
 		if visited[target.ID] {
 			return nil, fmt.Errorf("检测到跳板循环引用 (%s)", target.Name)
@@ -526,14 +915,14 @@ func (c *Controller) resolveHopChain(ctx context.Context, snap dialAssetsSnapsho
 			}
 			jumpConn = parsed
 		}
-		sub, err := c.resolveHopChain(ctx, snap, jumpConn, visited)
+		sub, err := c.resolveHopChainWithDraft(ctx, snap, jumpConn, "", "", visited)
 		if err != nil {
 			return nil, err
 		}
 		hops = append(hops, sub...)
 	}
 
-	hop, err := c.resolveSingleHop(ctx, snap, target)
+	hop, err := c.resolveSingleHop(ctx, snap, target, draftPass, draftTOTP)
 	if err != nil {
 		return nil, err
 	}
@@ -541,9 +930,11 @@ func (c *Controller) resolveHopChain(ctx context.Context, snap dialAssetsSnapsho
 	return hops, nil
 }
 
-func (c *Controller) resolveSingleHop(ctx context.Context, snap dialAssetsSnapshot, conn core.Connection) (mewossh.ResolvedHop, error) {
+func (c *Controller) resolveSingleHop(ctx context.Context, snap dialAssetsSnapshot, conn core.Connection, draftPass, draftTOTP string) (mewossh.ResolvedHop, error) {
 	hop := mewossh.ResolvedHop{Conn: conn}
-	if conn.CredentialSecretID != "" {
+	if draftPass != "" {
+		hop.Password = draftPass
+	} else if conn.CredentialSecretID != "" {
 		if b, err := c.Store.GetSecret(ctx, c.Vault, conn.CredentialSecretID, core.SecretPassword); err == nil {
 			hop.Password = string(b)
 			clear(b)
@@ -564,7 +955,9 @@ func (c *Controller) resolveSingleHop(ctx context.Context, snap dialAssetsSnapsh
 			}
 		}
 	}
-	if conn.TOTPSecretID != "" {
+	if draftTOTP != "" {
+		hop.TOTPSeed = draftTOTP
+	} else if conn.TOTPSecretID != "" {
 		if seed, err := c.Store.GetSecret(ctx, c.Vault, conn.TOTPSecretID, core.SecretTOTPSeed); err == nil {
 			hop.TOTPSeed = string(seed)
 			clear(seed)

@@ -1,9 +1,9 @@
 package workspace
 
 import (
-	_ "embed"
 	"time"
 
+	"mewossh/assets"
 	"mewossh/internal/ui/theme"
 
 	"github.com/egoist/mygo/ui"
@@ -29,11 +29,8 @@ func renderConnectingStage(u *ui.Context, p theme.Palette, tab *SessionTab) {
 	})
 }
 
-//go:embed connect_cat.webp
-var connectCatImage []byte
-
 func decodeConnectCat() *ui.Bitmap {
-	bitmap, err := ui.DecodeBitmap(connectCatImage)
+	bitmap, err := ui.DecodeBitmap(assets.ConnectCatWebP())
 	if err != nil {
 		panic("decode embedded connection illustration: " + err.Error())
 	}

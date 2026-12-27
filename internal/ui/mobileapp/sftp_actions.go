@@ -82,6 +82,7 @@ func (c *Controller) RefreshRemoteDir(sess *Session, dir string) {
 			sess.RemoteCWD = dir
 			sess.RemoteFiles = entries
 			sess.SFTPError = ""
+			c.RecordSFTPVisit(sess, dir)
 		})
 	}()
 }
@@ -230,11 +231,36 @@ func (c *Controller) OpenRemoteEditor(sess *Session, entry mewosftp.FileEntry) {
 				return
 			}
 			c.RemoteEditor.Snapshot = snap
+			c.RemoteEditor.OriginalContent = snap.Content
 			c.RemoteEditor.Content = snap.Content
+			c.RemoteEditor.ShowDiff = false
+			c.RemoteEditor.DiscardConfirmOpen = false
 			c.RemoteEditor.ErrorMsg = ""
 			c.RemoteEditor.HasConflict = false
 		})
 	}()
+}
+
+// RequestCloseRemoteEditor guards against accidental loss of unsaved changes.
+func (c *Controller) RequestCloseRemoteEditor() {
+	ed := &c.RemoteEditor
+	if !ed.Open {
+		return
+	}
+	if !ed.Loading && ed.Content != ed.OriginalContent {
+		ed.DiscardConfirmOpen = true
+		ed.Open = true
+		c.Invalidate()
+		return
+	}
+	c.RemoteEditor = RemoteEditorState{}
+	c.Invalidate()
+}
+
+// DiscardRemoteEditorChanges closes the remote editor discarding unsaved edits.
+func (c *Controller) DiscardRemoteEditorChanges() {
+	c.RemoteEditor = RemoteEditorState{}
+	c.Invalidate()
 }
 
 // SaveRemoteEditor writes edited content back to the remote host with mtime conflict detection.
@@ -273,7 +299,9 @@ func (c *Controller) SaveRemoteEditor(forceOverwrite bool) {
 				return
 			}
 			c.RemoteEditor.Snapshot = nextSnap
+			c.RemoteEditor.OriginalContent = nextSnap.Content
 			c.RemoteEditor.HasConflict = false
+			c.RemoteEditor.DiscardConfirmOpen = false
 			c.RemoteEditor.ConflictLatest = ""
 			c.Notify("已保存 "+ed.FileName, false)
 			c.RefreshRemoteDir(sess, sess.RemoteCWD)
@@ -309,6 +337,39 @@ func (c *Controller) PickAndUploadFiles(sess *Session) {
 			}
 			for _, localPath := range paths {
 				c.QueueUpload(sess, localPath, targetDir)
+			}
+		})
+	}()
+}
+
+// PickAndUploadDirectory opens the directory picker and queues a recursive upload into RemoteCWD.
+func (c *Controller) PickAndUploadDirectory(sess *Session) {
+	if sess == nil || sess.SFTPSvc == nil {
+		c.Notify("当前会话未就绪", true)
+		return
+	}
+	targetDir := sess.RemoteCWD
+	if targetDir == "" {
+		targetDir = "/"
+	}
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Title:     c.tr("选择要上传的目录"),
+			Directory: true,
+		})
+		if err != nil {
+			c.PostUI(func() { c.Notify("打开目录选择器失败："+err.Error(), true) })
+			return
+		}
+		if len(paths) == 0 {
+			return
+		}
+		c.PostUI(func() {
+			if c.SessionByID(sess.ID) == nil || sess.SFTPSvc == nil {
+				return
+			}
+			for _, localDir := range paths {
+				c.QueueUpload(sess, localDir, targetDir)
 			}
 		})
 	}()
@@ -668,6 +729,12 @@ func (c *Controller) TransferSnapshot() (items []core.TransferItem, activeCount 
 }
 
 func (c *Controller) askConflictAction(ctx context.Context, prompt mewosftp.ConflictPrompt) (mewosftp.ConflictAction, bool, error) {
+	switch c.Prefs.SFTPDefaultConflict {
+	case "overwrite":
+		return mewosftp.ConflictOverwrite, true, nil
+	case "skip":
+		return mewosftp.ConflictSkip, true, nil
+	}
 	ch := make(chan conflictPromptReply, 1)
 	item := &PendingConflictPrompt{Prompt: prompt, ReplyCh: ch}
 	c.PostUI(func() {

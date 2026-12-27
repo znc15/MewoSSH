@@ -35,6 +35,7 @@ func (c *Controller) startSessionMonitor(sess *Session, dialRes *mewossh.DialRes
 			sess.MetricsLoading = false
 			if err == nil {
 				sess.Metrics = snap
+				sess.MetricHistory.Add(snap, time.Now())
 			}
 		})
 	}

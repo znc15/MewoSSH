@@ -114,10 +114,10 @@ const term = new Terminal({
   convertEol: false,
   cursorBlink: true,
   cursorStyle: "bar",
-  fontFamily:
-    '"JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+  fontFamily: '"JetBrainsMono Nerd Font Mono", "HarmonyOS Sans", monospace',
   fontSize: currentFontSize,
-  lineHeight: 1.32,
+  lineHeight: 1.05,
+  letterSpacing: 0,
   scrollback: 5000,
   smoothScrollDuration: 90,
   theme: defaultTheme,
@@ -132,6 +132,23 @@ const webLinksAddon = new WebLinksAddon((_event, uri) => {
 term.loadAddon(fitAddon);
 term.loadAddon(searchAddon);
 term.loadAddon(webLinksAddon);
+
+const searchDecorations = {
+  matchBackground: "#F59E0B55",
+  matchBorder: "#F59E0B88",
+  matchOverviewRuler: "#F59E0B",
+  activeMatchBackground: "#2DD4BF88",
+  activeMatchBorder: "#2DD4BF",
+  activeMatchColorOverviewRuler: "#2DD4BF",
+};
+
+if (typeof searchAddon.onDidChangeResults === "function") {
+  searchAddon.onDidChangeResults((ev) => {
+    const idx = ev && typeof ev.resultIndex === "number" ? ev.resultIndex : -1;
+    const cnt = ev && typeof ev.resultCount === "number" ? ev.resultCount : 0;
+    callGo("MobileTerm.SearchResults", sessionID, idx, cnt);
+  });
+}
 
 const root = document.getElementById("term-root");
 term.open(root);
@@ -158,6 +175,47 @@ function scheduleFit(force = false) {
     fitTimer = 0;
     syncSize(force);
   }, 40);
+}
+
+function refreshFontMetrics() {
+  try {
+    term._core?._charSizeService?.measure?.();
+  } catch {}
+  try {
+    term._core?._renderService?.handleDevicePixelRatioChange?.();
+  } catch {}
+  if (typeof term.clearTextureAtlas === "function") {
+    try {
+      term.clearTextureAtlas();
+    } catch {}
+  }
+  scheduleFit(true);
+}
+
+function loadFontsAndRefresh(family, size) {
+  if (!document.fonts || typeof document.fonts.load !== "function") {
+    refreshFontMetrics();
+    return;
+  }
+  const fam =
+    family ||
+    term.options.fontFamily ||
+    '"JetBrainsMono Nerd Font Mono", "HarmonyOS Sans", monospace';
+  const sz = size || currentFontSize;
+  Promise.allSettled([
+    document.fonts.load(`400 ${sz}px ${fam}`),
+    document.fonts.load(`700 ${sz}px ${fam}`),
+    document.fonts.load(`400 ${sz}px "HarmonyOS Sans"`, "中"),
+    document.fonts.load(`700 ${sz}px "HarmonyOS Sans"`, "中"),
+    document.fonts.ready,
+  ]).then(() => refreshFontMetrics());
+}
+
+if (document.fonts) {
+  if (typeof document.fonts.addEventListener === "function") {
+    document.fonts.addEventListener("loadingdone", () => refreshFontMetrics());
+  }
+  loadFontsAndRefresh(term.options.fontFamily, currentFontSize);
 }
 
 const ro = new ResizeObserver(() => scheduleFit(false));
@@ -251,9 +309,46 @@ root.addEventListener(
 
 function applyConfig(cfg) {
   if (!cfg) return;
-  if (typeof cfg.fontSize === "number" && cfg.fontSize >= 9 && cfg.fontSize <= 24) {
+  let metricsChanged = false;
+  let fontChanged = false;
+  if (typeof cfg.fontFamily === "string" && cfg.fontFamily.trim()) {
+    const nextFontFamily = cfg.fontFamily.trim();
+    if (term.options.fontFamily !== nextFontFamily) {
+      term.options.fontFamily = nextFontFamily;
+      metricsChanged = true;
+      fontChanged = true;
+    }
+  }
+  if (typeof cfg.fontSize === "number" && cfg.fontSize >= 10 && cfg.fontSize <= 24) {
+    if (currentFontSize !== cfg.fontSize) {
+      fontChanged = true;
+    }
     currentFontSize = cfg.fontSize;
     term.options.fontSize = currentFontSize;
+    metricsChanged = true;
+  }
+  if (typeof cfg.lineHeight === "number" && cfg.lineHeight >= 1.0 && cfg.lineHeight <= 1.6) {
+    term.options.lineHeight = cfg.lineHeight;
+    metricsChanged = true;
+  }
+  if (typeof cfg.letterSpacing === "number" && cfg.letterSpacing >= -1 && cfg.letterSpacing <= 3) {
+    term.options.letterSpacing = Math.round(cfg.letterSpacing);
+    metricsChanged = true;
+  }
+  if (typeof cfg.paddingX === "number" && cfg.paddingX >= 0 && cfg.paddingX <= 32) {
+    document.documentElement.style.setProperty("--term-pad-x", `${Math.round(cfg.paddingX)}px`);
+  }
+  if (typeof cfg.paddingY === "number" && cfg.paddingY >= 0 && cfg.paddingY <= 32) {
+    document.documentElement.style.setProperty("--term-pad-y", `${Math.round(cfg.paddingY)}px`);
+  }
+  if (cfg.cursorStyle === "block" || cfg.cursorStyle === "bar" || cfg.cursorStyle === "underline") {
+    term.options.cursorStyle = cfg.cursorStyle;
+  }
+  if (typeof cfg.cursorBlink === "boolean") {
+    term.options.cursorBlink = cfg.cursorBlink;
+  }
+  if (typeof cfg.scrollback === "number" && cfg.scrollback >= 500 && cfg.scrollback <= 20000) {
+    term.options.scrollback = Math.round(cfg.scrollback);
   }
   if (cfg.theme) {
     term.options.theme = { ...defaultTheme, ...cfg.theme };
@@ -262,7 +357,14 @@ function applyConfig(cfg) {
       document.body.style.background = cfg.theme.background;
     }
   }
-  scheduleFit(true);
+  if (metricsChanged) {
+    refreshFontMetrics();
+    if (fontChanged) {
+      loadFontsAndRefresh(term.options.fontFamily, currentFontSize);
+    }
+  } else {
+    scheduleFit(true);
+  }
 }
 
 function handleCommand(cmd) {
@@ -297,18 +399,28 @@ function handleCommand(cmd) {
     }
     case "searchNext":
       if (cmd.query) {
-        searchAddon.findNext(cmd.query, { incremental: !!cmd.incremental });
+        searchAddon.findNext(cmd.query, {
+          incremental: !!cmd.incremental,
+          decorations: searchDecorations,
+        });
       } else {
         searchAddon.clearDecorations();
+        callGo("MobileTerm.SearchResults", sessionID, -1, 0);
       }
       break;
     case "searchPrev":
       if (cmd.query) {
-        searchAddon.findPrevious(cmd.query);
+        searchAddon.findPrevious(cmd.query, {
+          decorations: searchDecorations,
+        });
+      } else {
+        searchAddon.clearDecorations();
+        callGo("MobileTerm.SearchResults", sessionID, -1, 0);
       }
       break;
     case "searchClear":
       searchAddon.clearDecorations();
+      callGo("MobileTerm.SearchResults", sessionID, -1, 0);
       break;
     case "fit":
       scheduleFit(true);
